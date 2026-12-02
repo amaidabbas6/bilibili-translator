@@ -41,13 +41,23 @@ class Options:
 
 class Pipeline:
     def __init__(self, opts: Options, log: Callable[[str], None],
-                 progress: Callable[[str, float], None], cancel_event):
+                 progress: Callable[[str, float], None], cancel_event,
+                 pause_event=None, preview: Callable | None = None):
+        """``preview(original, cleaned, frame_index, total)`` is called now and then while rendering."""
         self.o = opts
         self.log = log
         self.progress = progress
         self.cancel = cancel_event
+        self.pause = pause_event
+        self.preview = preview
+        self.lang = None
+        self.eng_segs = []
+        self.cap_track = None
+        self.source = None
 
     def _check(self):
+        while self.pause is not None and self.pause.is_set() and not self.cancel.is_set():
+            time.sleep(0.2)
         if self.cancel.is_set():
             raise Cancelled()
 
@@ -66,6 +76,7 @@ class Pipeline:
                            lambda f: self.progress("Downloading", f), self.cancel,
                            o.cookies_file or None, o.cookies_browser or None)
         self._check()
+        self.source = src
         info = ff.probe(src)
         self.log(f"Video: {info.width}x{info.height} @ {info.fps:.2f} fps, {info.duration:.1f}s")
         work = out_dir / "work" / src.stem[:60]
@@ -84,6 +95,7 @@ class Pipeline:
                 wav16, o.whisper_model, o.translator, self.log,
                 lambda f: self.progress("Recognising speech", f), self.cancel, info.duration)
             self._check()
+            self.lang, self.eng_segs = lang, eng_segs
             write_srt(orig, out_dir / f"{src.stem}.{lang}.srt")
             write_srt(eng_segs, out_dir / f"{src.stem}.en.srt")
             self.log(f"Wrote {len(eng_segs)} English captions")
@@ -131,6 +143,7 @@ class Pipeline:
             cap_track = detect_captions(src, info, band=(o.caption_band_top, 1.0), log=self.log,
                                         progress=lambda f: self.progress("Finding burned-in captions", f),
                                         cancel_event=self.cancel)
+            self.cap_track = cap_track
         self._check()
 
         # 5. frame-by-frame: erase + draw English captions
@@ -193,6 +206,8 @@ class Pipeline:
                 if renderer:
                     out = renderer.draw(out, t)
                 enc.stdin.write(out.tobytes())
+                if self.preview and (idx % 12 == 0 or idx == total - 1):
+                    self.preview(frame.copy(), out.copy(), idx, total)
                 if idx % 10 == 0:
                     f = (idx + 1) / total
                     eta = (time.time() - t0) / f * (1 - f) if f > 0 else 0

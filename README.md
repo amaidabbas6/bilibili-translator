@@ -10,13 +10,18 @@ Double-click `run.bat` (the first run installs the components, a few minutes).
 
 ## How to use
 
-1. Paste the video address and click **Download** (or **Open local file...**).
-   For 1080p+ or members-only videos choose *Login cookies from* your browser, or give a `cookies.txt`.
-2. Move the **Frame** slider to a frame showing the watermark. Drag red boxes around it
-   (or click **Auto-detect watermark**). Click **Test removal on this frame** to check the result.
-3. Adjust the blue dashed line so the original captions are below it.
-4. Click **Start processing**. The result is in the output folder as `<title> [EN].mp4`,
-   plus `.en.srt` and an original-language `.srt`.
+1. Paste the video address and click **Download** (or **Open local file**).
+   For 1080p+ or members-only videos, click **Not signed in** and pick the browser where you
+   are logged in to bilibili.com (or load a `cookies.txt`).
+2. Drag the slider under the preview to a frame that shows the watermark. Use the floating tools
+   on the preview: **auto-detect** (sparkle), or **draw a box** around the logo.
+   The **eye** tool (or the *Cleaned* / *Split* view) shows the cleaned frame side by side.
+3. Drag the blue dashed line so the original captions sit below it.
+4. Pick options on the right (fill engine, captions, voice — the ▶ button plays a voice sample),
+   check the time estimate, and click **Translate video**.
+5. The processing screen shows a live before/after, each step, and the time left.
+   **Pause** and **Cancel** work at any time. When done: **Open video** or **Show in folder**.
+   The result is `<title> [EN].mp4`, plus `.en.srt` and an original-language `.srt`.
 
 ## What runs under the hood (all free)
 

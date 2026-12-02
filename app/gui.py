@@ -1,106 +1,79 @@
-"""Desktop GUI (PySide6)."""
+"""Desktop GUI (PySide6) — dark 'studio' design: a setup screen and a live processing screen."""
 from __future__ import annotations
 
 import os
+import re
+import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPoint, QRect, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSlider, QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
+                               QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
-from .config import DEFAULT_OUTPUT_DIR, EDGE_VOICES, WHISPER_MODELS
+from .config import DEFAULT_OUTPUT_DIR
 from .pipeline import Options, Pipeline
+from .ui import theme as T
+from .ui.widgets import (Preview, Segmented, StageChip, StepRow, Toggle, Tracks, card, card_header,
+                         inset_row, label, setting_row, tool_button)
+
+VOICES = [
+    ("Aria · US English, female", "edge", "en-US-AriaNeural"),
+    ("Guy · US English, male", "edge", "en-US-GuyNeural"),
+    ("Jenny · US English, female", "edge", "en-US-JennyNeural"),
+    ("Christopher · US English, male", "edge", "en-US-ChristopherNeural"),
+    ("Sonia · British English, female", "edge", "en-GB-SoniaNeural"),
+    ("Ryan · British English, male", "edge", "en-GB-RyanNeural"),
+    ("Natasha · Australian English, female", "edge", "en-AU-NatashaNeural"),
+    ("Neerja · Indian English, female", "edge", "en-IN-NeerjaNeural"),
+    ("Windows voice · offline", "offline", ""),
+]
+STAGES = [("download", "Download"), ("speech", "Recognise speech"), ("translate", "Translate to English"),
+          ("voice", "English voice"), ("clean", "Clean video & add captions"), ("export", "Export MP4")]
+CHIP_NAMES = {"download": "Downloaded", "speech": "Speech", "translate": "Translate", "voice": "Voice",
+              "clean": "Clean video", "export": "Export"}
+LANG_NAMES = {"zh": "Chinese", "ja": "Japanese", "ko": "Korean", "en": "English", "es": "Spanish",
+              "fr": "French", "de": "German", "ru": "Russian", "pt": "Portuguese", "it": "Italian",
+              "ar": "Arabic", "hi": "Hindi", "ur": "Urdu", "th": "Thai", "vi": "Vietnamese", "id": "Indonesian"}
 
 
-# ------------------------------------------------------------------ preview
-class Preview(QLabel):
-    """Shows a video frame; drag the mouse to mark watermark regions."""
-    regions_changed = Signal()
+def fmt_time(sec: float) -> str:
+    sec = int(max(0, sec))
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60:02d}:{sec % 60:02d}"
 
-    def __init__(self):
-        super().__init__("Download or open a video to preview it here.\n"
-                         "Then drag boxes over the watermark (optional).")
-        self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(560, 315)
-        self.setStyleSheet("background:#111;color:#aaa;border:1px solid #333;")
-        self.frame = None
-        self.regions: list[tuple[int, int, int, int]] = []
-        self.auto_boxes: list[tuple[int, int, int, int]] = []
-        self.caption_top = 0.62
-        self._drag = None
 
-    def set_frame(self, bgr: np.ndarray):
-        self.frame = bgr
-        self.update()
+def fmt_duration(sec: float) -> str:
+    if sec < 60:
+        return "under a minute"
+    m = int(round(sec / 60))
+    return f"≈ {m // 60} h {m % 60:02d} min" if m >= 60 else f"≈ {m} min"
 
-    def _geom(self):
-        h, w = self.frame.shape[:2]
-        s = min(self.width() / w, self.height() / h)
-        dw, dh = int(w * s), int(h * s)
-        return s, (self.width() - dw) // 2, (self.height() - dh) // 2, dw, dh
 
-    def paintEvent(self, ev):
-        if self.frame is None:
-            return super().paintEvent(ev)
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#111"))
-        s, ox, oy, dw, dh = self._geom()
-        rgb = cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB)
-        img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888)
-        p.drawPixmap(QRect(ox, oy, dw, dh), QPixmap.fromImage(img))
-        # caption search band
-        p.setPen(QPen(QColor(80, 160, 255), 1, Qt.DashLine))
-        yb = oy + int(dh * self.caption_top)
-        p.drawLine(ox, yb, ox + dw, yb)
-        p.drawText(ox + 6, yb - 4, "caption search area below")
-        for boxes, color in ((self.auto_boxes, QColor(255, 200, 0)), (self.regions, QColor(255, 60, 60))):
-            p.setPen(QPen(color, 2))
-            for x, y, w, h in boxes:
-                p.drawRect(int(ox + x * s), int(oy + y * s), int(w * s), int(h * s))
-        if self._drag:
-            p.setPen(QPen(QColor(255, 60, 60), 1, Qt.DashLine))
-            p.drawRect(QRect(self._drag[0], self._drag[1]).normalized())
-        p.end()
-
-    def mousePressEvent(self, e):
-        if self.frame is not None and e.button() == Qt.LeftButton:
-            self._drag = [e.position().toPoint(), e.position().toPoint()]
-
-    def mouseMoveEvent(self, e):
-        if self._drag:
-            self._drag[1] = e.position().toPoint()
-            self.update()
-
-    def mouseReleaseEvent(self, e):
-        if not self._drag:
-            return
-        r = QRect(self._drag[0], self._drag[1]).normalized()
-        self._drag = None
-        s, ox, oy, _, _ = self._geom()
-        x, y = int((r.x() - ox) / s), int((r.y() - oy) / s)
-        w, h = int(r.width() / s), int(r.height() / s)
-        H, W = self.frame.shape[:2]
-        x, y = max(0, x), max(0, y)
-        w, h = min(w, W - x), min(h, H - y)
-        if w > 4 and h > 4:
-            self.regions.append((x, y, w, h))
-            self.regions_changed.emit()
-        self.update()
+def dot_icon(color: str) -> QIcon:
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(4, 4, 8, 8)
+    p.end()
+    return QIcon(pm)
 
 
 # ------------------------------------------------------------------ worker
 class Worker(QObject):
     log = Signal(str)
     progress = Signal(str, float)
-    finished = Signal(str)
+    preview = Signal(object, object, int, int)
+    finished = Signal(object)
     failed = Signal(str)
 
     def __init__(self, fn):
@@ -108,256 +81,677 @@ class Worker(QObject):
         self.fn = fn
 
     def run(self):
+        from .downloader import Cancelled
+
         try:
-            self.finished.emit(str(self.fn(self) or ""))
+            self.finished.emit(self.fn(self))
+        except Cancelled:
+            self.failed.emit("Cancelled")
         except Exception as e:
-            from .downloader import Cancelled
-
-            if isinstance(e, Cancelled):
-                self.failed.emit("Cancelled")
-            else:
-                self.log.emit(traceback.format_exc())
-                self.failed.emit(str(e))
+            self.log.emit(traceback.format_exc())
+            self.failed.emit(str(e) or e.__class__.__name__)
 
 
-# -------------------------------------------------------------- main window
-class MainWindow(QMainWindow):
+# ============================================================ setup screen
+class SetupPage(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Bilibili Video Translator - download, clean, translate to English")
-        self.resize(1180, 820)
-        self.cancel_event = threading.Event()
-        self.thread = None
-        self.video_path = ""
+        self.setObjectName("page")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        root = QWidget()
-        self.setCentralWidget(root)
-        main = QHBoxLayout(root)
-
-        # left: source + preview + log
-        left = QVBoxLayout()
-        main.addLayout(left, 3)
-        src = QGroupBox("1. Video")
-        sl = QFormLayout(src)
+        # source bar
+        src = QHBoxLayout()
+        src.setContentsMargins(20, 16, 20, 16)
+        src.setSpacing(12)
+        self.url_box = QFrame()
+        self.url_box.setObjectName("urlBox")
+        ub = QHBoxLayout(self.url_box)
+        ub.setContentsMargins(16, 6, 8, 6)
+        ub.setSpacing(10)
+        li = QLabel()
+        li.setPixmap(T.icon_pixmap("link", T.MUTED, 18))
         self.url = QLineEdit()
-        self.url.setPlaceholderText("https://www.bilibili.com/video/BV...")
-        row = QHBoxLayout()
-        row.addWidget(self.url)
-        self.btn_dl = QPushButton("Download")
-        self.btn_open = QPushButton("Open local file...")
-        row.addWidget(self.btn_dl)
-        row.addWidget(self.btn_open)
-        sl.addRow("Video address:", row)
-        crow = QHBoxLayout()
-        self.cookie_browser = QComboBox()
-        self.cookie_browser.addItems(["(none)", "edge", "chrome", "firefox"])
-        self.cookie_file = QLineEdit()
-        self.cookie_file.setPlaceholderText("optional cookies.txt (for 1080p+ / members-only)")
-        b = QPushButton("...")
-        b.clicked.connect(lambda: self._pick_file(self.cookie_file, "Cookies (*.txt)"))
-        crow.addWidget(QLabel("Login cookies from"))
-        crow.addWidget(self.cookie_browser)
-        crow.addWidget(self.cookie_file)
-        crow.addWidget(b)
-        sl.addRow(crow)
-        orow = QHBoxLayout()
-        self.out_dir = QLineEdit(str(DEFAULT_OUTPUT_DIR))
-        b2 = QPushButton("...")
-        b2.clicked.connect(self._pick_dir)
-        orow.addWidget(self.out_dir)
-        orow.addWidget(b2)
-        sl.addRow("Output folder:", orow)
-        self.lbl_file = QLabel("No video loaded")
-        sl.addRow("Loaded:", self.lbl_file)
-        left.addWidget(src)
+        self.url.setObjectName("url")
+        self.url.setPlaceholderText("Paste a Bilibili video address, e.g. https://www.bilibili.com/video/BV…")
+        self.url.setAccessibleName("Video address")
+        self.btn_paste = QPushButton("Paste")
+        self.btn_paste.setObjectName("ghost")
+        ub.addWidget(li)
+        ub.addWidget(self.url, 1)
+        ub.addWidget(self.btn_paste)
+        self.url_box.setMinimumHeight(48)
+        src.addWidget(self.url_box, 1)
+        self.btn_download = QPushButton("  Download")
+        self.btn_download.setObjectName("primary")
+        self.btn_download.setIcon(T.icon("download", T.BG, 18))
+        self.btn_download.setMinimumHeight(48)
+        self.btn_open = QPushButton("Open local file")
+        self.btn_open.setMinimumHeight(48)
+        self.login = QToolButton()
+        self.login.setObjectName("chip")
+        self.login.setPopupMode(QToolButton.InstantPopup)
+        self.login.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        for w in (self.btn_download, self.btn_open, self.login):
+            src.addWidget(w)
+        root.addLayout(src)
+
+        # body
+        body = QHBoxLayout()
+        body.setContentsMargins(20, 0, 20, 16)
+        body.setSpacing(16)
+        root.addLayout(body, 1)
+
+        # preview card
+        pc, pl = card((0, 0, 0, 0), 0)
+        head = QFrame()
+        head.setObjectName("cardHead")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(14, 12, 14, 12)
+        tcol = QVBoxLayout()
+        tcol.setSpacing(2)
+        self.video_title = label("No video yet")
+        self.video_title.setStyleSheet("font-weight: 600;")
+        self.video_meta = label("Download a video or open one to start", "muted")
+        tcol.addWidget(self.video_title)
+        tcol.addWidget(self.video_meta)
+        hl.addLayout(tcol, 1)
+        self.view = Segmented([("Original", "original"), ("Cleaned", "cleaned"), ("Split", "split")])
+        self.view.setFixedWidth(270)
+        hl.addWidget(self.view)
+        pl.addWidget(head)
 
         self.preview = Preview()
-        left.addWidget(self.preview, 1)
-        prow = QHBoxLayout()
-        self.btn_detect = QPushButton("Auto-detect watermark")
-        self.btn_clear = QPushButton("Clear boxes")
-        self.btn_test = QPushButton("Test removal on this frame")
+        pl.addWidget(self.preview, 1)
+        self.toolbar = QFrame(self.preview)
+        self.toolbar.setObjectName("toolbar")
+        tb = QHBoxLayout(self.toolbar)
+        tb.setContentsMargins(6, 6, 6, 6)
+        tb.setSpacing(6)
+        self.t_draw = tool_button("draw", "Draw a box around the watermark", checkable=True)
+        self.t_detect = tool_button("sparkle", "Auto-detect watermark")
+        self.t_test = tool_button("eye", "Test removal on this frame")
+        self.t_clear = tool_button("trash", "Clear boxes")
+        for b in (self.t_draw, self.t_detect, self.t_test, self.t_clear):
+            tb.addWidget(b)
+        self.toolbar.move(12, 12)
+        self.toolbar.adjustSize()
+
+        tl = QVBoxLayout()
+        tl.setContentsMargins(14, 12, 14, 14)
+        tl.setSpacing(10)
+        srow = QHBoxLayout()
+        srow.setSpacing(12)
+        self.time_label = label("00:00 / 00:00", "muted")
+        self.time_label.setStyleSheet(f"color: {T.TEXT_2};")
         self.seek = QSlider(Qt.Horizontal)
         self.seek.setRange(0, 1000)
         self.seek.setValue(300)
-        prow.addWidget(QLabel("Frame:"))
-        prow.addWidget(self.seek, 1)
-        prow.addWidget(self.btn_detect)
-        prow.addWidget(self.btn_clear)
-        prow.addWidget(self.btn_test)
-        left.addLayout(prow)
+        self.seek.setAccessibleName("Preview position")
+        srow.addWidget(self.time_label)
+        srow.addWidget(self.seek, 1)
+        tl.addLayout(srow)
+        self.tracks = Tracks()
+        tl.addWidget(self.tracks)
+        pl.addLayout(tl)
+        body.addWidget(pc, 1)
 
-        self.status = QLabel("Ready")
+        # settings column
+        side = QWidget()
+        side.setObjectName("transparent")
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(0, 0, 4, 0)
+        sl.setSpacing(12)
+
+        c1, l1 = card()
+        self.wm_on = Toggle(True, "Remove watermark")
+        h, self.wm_sub = card_header("eraser", T.AMBER, "Remove watermark", "Auto-find, or draw a box · AI fill, no blur", self.wm_on)
+        l1.addLayout(h)
+        l1.addWidget(label("Fill engine", "muted"))
+        self.engine = Segmented([("MI-GAN", "migan"), ("LaMa · best", "lama"), ("Fast draft", "opencv")])
+        self.engine.setToolTip("MI-GAN: sharp and practical on a laptop.\nLaMa: best quality, about 10× slower.\n"
+                               "Fast draft: instant but softer.")
+        l1.addWidget(self.engine)
+        sl.addWidget(c1)
+
+        c2, l2 = card()
+        h, self.cap_sub = card_header("captions", T.ACCENT, "English captions", "Any language → English")
+        l2.addLayout(h)
+        self.rmcap_on = Toggle(True, "Erase original captions")
+        self.burn_on = Toggle(True, "Burn English captions into video")
+        self.soft_on = Toggle(True, "Add subtitle track and .srt file")
+        l2.addLayout(setting_row("Erase original captions", self.rmcap_on))
+        l2.addLayout(setting_row("Burn English captions into video", self.burn_on))
+        l2.addLayout(setting_row("Add subtitle track + .srt file", self.soft_on))
+        self.translator = Segmented([("Google · free", "google"), ("Offline", "whisper")], compact=True)
+        self.translator.setFixedWidth(220)
+        l2.addWidget(inset_row("Translator", self.translator))
+        sl.addWidget(c2)
+
+        c3, l3 = card()
+        self.dub_on = Toggle(True, "English voice")
+        h, _ = card_header("mic", T.GREEN, "English voice", "Replaces the original speech", self.dub_on)
+        l3.addLayout(h)
+        vrow = QHBoxLayout()
+        vrow.setSpacing(10)
+        self.btn_sample = QToolButton()
+        self.btn_sample.setIcon(T.icon("play", T.GREEN, 14))
+        self.btn_sample.setFixedSize(40, 40)
+        self.btn_sample.setToolTip("Play a voice sample")
+        self.btn_sample.setAccessibleName("Play a voice sample")
+        self.btn_sample.setStyleSheet(f"QToolButton {{ background: {T.RAISED}; border-radius: 10px; }}")
+        self.voice = QComboBox()
+        for text, engine, v in VOICES:
+            self.voice.addItem(text, (engine, v))
+        self.voice.setAccessibleName("Voice")
+        vrow.addWidget(self.btn_sample)
+        vrow.addWidget(self.voice, 1)
+        l3.addLayout(vrow)
+        mrow = QHBoxLayout()
+        mrow.addWidget(label("Keep background music", "muted"), 1)
+        self.music_val = label("12%")
+        mrow.addWidget(self.music_val)
+        l3.addLayout(mrow)
+        self.music = QSlider(Qt.Horizontal)
+        self.music.setObjectName("green")
+        self.music.setRange(0, 60)
+        self.music.setValue(12)
+        self.music.setAccessibleName("Keep background music")
+        l3.addWidget(self.music)
+        self.accuracy = Segmented([("Fast", "base"), ("Balanced", "small"), ("Best", "medium")], current="small", compact=True)
+        self.accuracy.setFixedWidth(220)
+        self.accuracy.setToolTip("Speech recognition model: Fast = Whisper base, Balanced = small, Best = medium")
+        l3.addWidget(inset_row("Speech accuracy", self.accuracy))
+        sl.addWidget(c3)
+        sl.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidget(side)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(392)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body.addWidget(scroll)
+
+        # footer
+        foot = QFrame()
+        foot.setObjectName("footer")
+        fl = QHBoxLayout(foot)
+        fl.setContentsMargins(20, 14, 20, 14)
+        fl.setSpacing(16)
+        self.chips = {}
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        for key, _ in STAGES:
+            c = StageChip(CHIP_NAMES[key])
+            self.chips[key] = c
+            chips.addWidget(c)
+        fl.addLayout(chips)
+        fl.addStretch(1)
+        ecol = QVBoxLayout()
+        ecol.setSpacing(2)
+        self.est = label("")
+        self.est.setAlignment(Qt.AlignRight)
+        self.est_sub = label("Saves as “… [EN].mp4” with .srt", "muted")
+        self.est_sub.setAlignment(Qt.AlignRight)
+        ecol.addWidget(self.est)
+        ecol.addWidget(self.est_sub)
+        fl.addLayout(ecol)
+        self.cta = QPushButton("Translate video  ")
+        self.cta.setObjectName("cta")
+        self.cta.setIcon(T.icon("arrow", T.BG, 18))
+        self.cta.setLayoutDirection(Qt.RightToLeft)
+        fl.addWidget(self.cta)
+        root.addWidget(foot)
+
+
+# ======================================================= processing screen
+class ProcessingPage(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("page")
+        body = QHBoxLayout(self)
+        body.setContentsMargins(20, 16, 20, 16)
+        body.setSpacing(16)
+
+        pc, pl = card((0, 0, 0, 0), 0)
+        head = QFrame()
+        head.setObjectName("cardHead")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(14, 12, 14, 12)
+        tcol = QVBoxLayout()
+        tcol.setSpacing(2)
+        self.title = label("")
+        self.title.setStyleSheet("font-weight: 600;")
+        self.sub = label("Live preview appears while the video is being cleaned", "muted")
+        tcol.addWidget(self.title)
+        tcol.addWidget(self.sub)
+        hl.addLayout(tcol, 1)
+        self.view = Segmented([("Original", "original"), ("Cleaned", "cleaned"), ("Split", "split")], current="split")
+        self.view.setFixedWidth(270)
+        hl.addWidget(self.view)
+        pl.addWidget(head)
+        self.preview = Preview(interactive=False)
+        self.preview.mode = "split"
+        self.preview.empty_text = "Preparing… the before/after preview starts with the video-cleaning step"
+        pl.addWidget(self.preview, 1)
+        brow = QHBoxLayout()
+        brow.setContentsMargins(14, 14, 14, 14)
+        brow.setSpacing(12)
+        self.render_bar = QProgressBar()
+        self.render_bar.setRange(0, 1000)
+        self.render_bar.setTextVisible(False)
+        self.render_bar.setMaximumHeight(6)
+        self.render_label = label("", "muted")
+        brow.addWidget(self.render_bar, 1)
+        brow.addWidget(self.render_label)
+        pl.addLayout(brow)
+        body.addWidget(pc, 1)
+
+        side = QVBoxLayout()
+        side.setSpacing(12)
+        c, l = card((20, 20, 20, 20), 18)
+        top = QHBoxLayout()
+        self.percent = label("0%", "big")
+        top.addWidget(self.percent, 0, Qt.AlignBottom)
+        top.addStretch(1)
+        eta = QVBoxLayout()
+        eta.setSpacing(0)
+        self.eta_title = e1 = label("Time left", "muted")
+        e1.setAlignment(Qt.AlignRight)
+        self.eta = label("—")
+        self.eta.setAlignment(Qt.AlignRight)
+        self.eta.setStyleSheet("font-size: 14pt; font-weight: 600;")
+        eta.addWidget(e1)
+        eta.addWidget(self.eta)
+        top.addLayout(eta)
+        l.addLayout(top)
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
-        left.addWidget(self.status)
-        left.addWidget(self.bar)
-        self.logbox = QPlainTextEdit()
-        self.logbox.setReadOnly(True)
-        self.logbox.setMaximumHeight(170)
-        left.addWidget(self.logbox)
-
-        # right: options
-        right = QVBoxLayout()
-        main.addLayout(right, 2)
-
-        wm = QGroupBox("2. Watermark removal (AI fill - no blur)")
-        wl = QFormLayout(wm)
-        self.chk_wm = QCheckBox("Remove watermark")
-        self.chk_wm.setChecked(True)
-        wl.addRow(self.chk_wm)
-        self.engine = QComboBox()
-        self.engine.addItem("MI-GAN AI fill (sharp, recommended)", "migan")
-        self.engine.addItem("LaMa AI fill (best, very slow on CPU)", "lama")
-        self.engine.addItem("OpenCV (fastest, softer)", "opencv")
-        wl.addRow("Engine:", self.engine)
-        wl.addRow(QLabel("Tip: drag red boxes on the preview around the logo.\n"
-                         "No boxes = automatic search along the edges."))
-        right.addWidget(wm)
-
-        cap = QGroupBox("3. Captions -> English")
-        cl = QFormLayout(cap)
-        self.chk_rmcap = QCheckBox("Erase original burned-in captions (AI fill)")
-        self.chk_rmcap.setChecked(True)
-        self.chk_burn = QCheckBox("Burn English captions into video")
-        self.chk_burn.setChecked(True)
-        self.chk_soft = QCheckBox("Also add selectable English subtitle track + .srt")
-        self.chk_soft.setChecked(True)
-        self.band = QDoubleSpinBox()
-        self.band.setRange(0.0, 0.95)
-        self.band.setSingleStep(0.02)
-        self.band.setValue(0.62)
-        self.band.valueChanged.connect(self._band_changed)
-        for w in (self.chk_rmcap, self.chk_burn, self.chk_soft):
-            cl.addRow(w)
-        cl.addRow("Caption area starts at (0-1 of height):", self.band)
-        right.addWidget(cap)
-
-        au = QGroupBox("4. Speech -> English audio")
-        al = QFormLayout(au)
-        self.chk_dub = QCheckBox("Replace speech with English voice")
-        self.chk_dub.setChecked(True)
-        al.addRow(self.chk_dub)
-        self.whisper = QComboBox()
-        self.whisper.addItems(WHISPER_MODELS)
-        self.whisper.setCurrentText("small")
-        al.addRow("Speech model (Whisper):", self.whisper)
-        self.translator = QComboBox()
-        self.translator.addItem("Google Translate (free, online)", "google")
-        self.translator.addItem("Whisper translate (free, offline)", "whisper")
-        al.addRow("Translator:", self.translator)
-        self.tts = QComboBox()
-        self.tts.addItem("Edge neural voice (free, online)", "edge")
-        self.tts.addItem("Windows voice (free, offline)", "offline")
-        al.addRow("Voice engine:", self.tts)
-        self.voice = QComboBox()
-        self.voice.addItems(EDGE_VOICES)
-        al.addRow("Voice:", self.voice)
-        self.orig_vol = QSlider(Qt.Horizontal)
-        self.orig_vol.setRange(0, 60)
-        self.orig_vol.setValue(12)
-        al.addRow("Keep original audio (music) %:", self.orig_vol)
-        right.addWidget(au)
-
-        self.btn_go = QPushButton("Start processing")
-        self.btn_go.setMinimumHeight(44)
-        self.btn_go.setStyleSheet("font-weight:bold;font-size:15px;")
+        self.bar.setTextVisible(False)
+        l.addWidget(self.bar)
+        steps = QVBoxLayout()
+        steps.setSpacing(2)
+        self.steps = {}
+        for key, title in STAGES:
+            r = StepRow(title)
+            self.steps[key] = r
+            steps.addWidget(r)
+        l.addLayout(steps)
+        self.btn_row = QHBoxLayout()
+        self.btn_row.setSpacing(10)
+        self.btn_pause = QPushButton("Pause")
         self.btn_cancel = QPushButton("Cancel")
-        self.btn_cancel.setEnabled(False)
-        self.btn_out = QPushButton("Open output folder")
-        right.addWidget(self.btn_go)
-        right.addWidget(self.btn_cancel)
-        right.addWidget(self.btn_out)
-        right.addStretch(1)
+        self.btn_cancel.setObjectName("danger")
+        self.btn_open_video = QPushButton("Open video")
+        self.btn_open_video.setObjectName("primary")
+        self.btn_show = QPushButton("Show in folder")
+        self.btn_again = QPushButton("New video")
+        for b in (self.btn_pause, self.btn_cancel, self.btn_open_video, self.btn_show, self.btn_again):
+            b.setMinimumHeight(44)
+            self.btn_row.addWidget(b)
+        l.addLayout(self.btn_row)
+        side.addWidget(c)
 
-        self.btn_dl.clicked.connect(self.on_download)
-        self.btn_open.clicked.connect(self.on_open)
-        self.btn_detect.clicked.connect(self.on_detect)
-        self.btn_clear.clicked.connect(self.on_clear)
-        self.btn_test.clicked.connect(self.on_test)
-        self.seek.sliderReleased.connect(self._load_preview)
-        self.btn_go.clicked.connect(self.on_start)
-        self.btn_cancel.clicked.connect(lambda: (self.cancel_event.set(), self.status.setText("Cancelling...")))
-        self.btn_out.clicked.connect(lambda: os.startfile(self.out_dir.text()))
+        dc, dl = card((0, 0, 0, 0), 0)
+        self.btn_details = QPushButton("Details")
+        self.btn_details.setObjectName("flat")
+        self.btn_details.setIcon(T.icon("chevron_down", T.MUTED, 14))
+        self.btn_details.setLayoutDirection(Qt.RightToLeft)
+        dl.addWidget(self.btn_details)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(170)
+        self.log.setVisible(False)
+        wrap = QVBoxLayout()
+        wrap.setContentsMargins(12, 0, 12, 12)
+        wrap.addWidget(self.log)
+        dl.addLayout(wrap)
+        self.last_line = label("", "mono")
+        self.last_line.setContentsMargins(16, 0, 16, 14)
+        self.last_line.setWordWrap(True)
+        dl.addWidget(self.last_line)
+        side.addWidget(dc)
+        side.addStretch(1)
+        sw = QWidget()
+        sw.setObjectName("transparent")
+        sw.setLayout(side)
+        sw.setFixedWidth(400)
+        body.addWidget(sw)
+        self.btn_details.clicked.connect(self.toggle_details)
+        self.set_finished(False)
 
-    # ------------------------------------------------------------ helpers
-    def _pick_file(self, edit, flt):
-        p, _ = QFileDialog.getOpenFileName(self, "Choose file", "", flt)
-        if p:
-            edit.setText(p)
+    def toggle_details(self):
+        show = not self.log.isVisible()
+        self.log.setVisible(show)
+        self.last_line.setVisible(not show)
+        self.btn_details.setIcon(T.icon("chevron_up" if show else "chevron_down", T.MUTED, 14))
 
-    def _pick_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Output folder", self.out_dir.text())
+    def set_finished(self, done: bool):
+        for b in (self.btn_pause, self.btn_cancel):
+            b.setVisible(not done)
+        for b in (self.btn_open_video, self.btn_show, self.btn_again):
+            b.setVisible(done)
+
+
+# ============================================================ main window
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Bilibili Translator")
+        self.setWindowIcon(QIcon(T.logo_pixmap(64)))
+        self.resize(1440, 900)
+        self.setMinimumSize(1180, 760)
+        self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.thread = None
+        self.video_path = ""
+        self.info = None
+        self.out_dir = str(DEFAULT_OUTPUT_DIR)
+        self.cookies_file = ""
+        self.cookies_browser = ""
+        self.result_path = None
+
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        rl = QVBoxLayout(root)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        rl.addWidget(self._header())
+        self.pages = QStackedWidget()
+        self.setup = SetupPage()
+        self.proc = ProcessingPage()
+        self.pages.addWidget(self.setup)
+        self.pages.addWidget(self.proc)
+        rl.addWidget(self.pages, 1)
+
+        self._login_menu()
+        self._wire()
+        self._update_estimate()
+
+    # ---------------------------------------------------------- header
+    def _header(self):
+        h = QFrame()
+        h.setObjectName("header")
+        l = QHBoxLayout(h)
+        l.setContentsMargins(20, 12, 20, 12)
+        l.setSpacing(12)
+        logo = QLabel()
+        logo.setPixmap(T.logo_pixmap(28))
+        l.addWidget(logo)
+        l.addWidget(label("Bilibili Translator", "title"))
+        l.addWidget(label("Free models · runs on this PC", "pill"))
+        l.addStretch(1)
+        self.status_dot = QLabel()
+        self.status_dot.setFixedSize(10, 10)
+        self.status_text = label("", "")
+        self.status_text.setStyleSheet(f"color: {T.TEXT_2};")
+        l.addWidget(self.status_dot)
+        l.addWidget(self.status_text)
+        self.btn_folder = QPushButton()
+        self.btn_folder.setIcon(T.icon("folder", T.TEXT_2, 16))
+        self.btn_folder.setToolTip("Where finished videos are saved — click to change")
+        self._set_folder_text()
+        l.addWidget(self.btn_folder)
+        self.btn_settings = QToolButton()
+        self.btn_settings.setIcon(T.icon("settings", T.TEXT_2, 16))
+        self.btn_settings.setFixedSize(36, 36)
+        self.btn_settings.setAccessibleName("Settings")
+        self.btn_settings.setStyleSheet(f"QToolButton {{ border: 1px solid {T.LINE_2}; border-radius: 8px; }}")
+        self.btn_settings.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(self)
+        m.addAction("Open output folder", lambda: os.startfile(self.out_dir))
+        m.addAction("Change output folder…", self.pick_folder)
+        m.addSeparator()
+        m.addAction("Reset caption area", lambda: self._set_band(0.62))
+        m.addAction("Open project page", lambda: os.startfile("https://github.com/amaidabbas6/bilibili-translator"))
+        self.btn_settings.setMenu(m)
+        l.addWidget(self.btn_settings)
+        self._set_status(None)
+        return h
+
+    def _set_status(self, text, color=T.ACCENT):
+        self.status_dot.setVisible(bool(text))
+        self.status_text.setVisible(bool(text))
+        if text:
+            self.status_text.setText(text)
+            self.status_dot.setStyleSheet(f"background: {color}; border-radius: 5px;")
+
+    def _set_folder_text(self):
+        p = self.out_dir
+        self.btn_folder.setText("  " + (p if len(p) < 38 else "…" + p[-36:]))
+
+    def pick_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Save finished videos to", self.out_dir)
         if d:
-            self.out_dir.setText(d)
+            self.out_dir = d
+            self._set_folder_text()
 
-    def _band_changed(self, v):
-        self.preview.caption_top = v
-        self.preview.update()
+    def _login_menu(self):
+        m = QMenu(self)
+        g = QActionGroup(self)
+        opts = [("Not signed in", ""), ("Use Microsoft Edge login", "edge"),
+                ("Use Chrome login", "chrome"), ("Use Firefox login", "firefox")]
+        for text, val in opts:
+            a = QAction(text, self, checkable=True)
+            a.setData(val)
+            a.setChecked(val == "")
+            g.addAction(a)
+            m.addAction(a)
+            a.triggered.connect(lambda _=False, v=val: self._set_login(v, ""))
+        m.addSeparator()
+        m.addAction("Load cookies.txt…", self._pick_cookies)
+        self.setup.login.setMenu(m)
+        self._set_login("", "")
 
-    def append_log(self, s):
-        self.logbox.appendPlainText(s)
+    def _set_login(self, browser, cookie_file):
+        self.cookies_browser, self.cookies_file = browser, cookie_file
+        s = self.setup.login
+        if cookie_file:
+            s.setText("Signed in via cookies.txt")
+        elif browser:
+            s.setText(f"Signed in via {browser.capitalize()}")
+        else:
+            s.setText("Not signed in")
+        s.setIcon(dot_icon(T.GREEN if (browser or cookie_file) else "#5C6578"))
+        s.setToolTip("Bilibili needs a login for 1080p+ and members-only videos.\n"
+                     "Pick the browser where you are signed in to bilibili.com.")
 
-    def set_progress(self, stage, f):
-        self.status.setText(stage)
-        self.bar.setValue(int(f * 1000))
+    def _pick_cookies(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Cookies file", "", "Cookies (*.txt)")
+        if p:
+            self._set_login("", p)
 
-    def _busy(self, busy):
-        for w in (self.btn_go, self.btn_dl, self.btn_open, self.btn_detect, self.btn_test):
+    # ------------------------------------------------------------ wiring
+    def _wire(self):
+        s = self.setup
+        s.btn_paste.clicked.connect(lambda: s.url.setText(QGuiApplication.clipboard().text().strip()))
+        s.btn_download.clicked.connect(self.on_download)
+        s.url.returnPressed.connect(self.on_download)
+        s.btn_open.clicked.connect(self.on_open)
+        self.btn_folder.clicked.connect(self.pick_folder)
+        s.view.changed.connect(self.on_view)
+        s.t_draw.toggled.connect(self.on_draw_mode)
+        s.t_detect.clicked.connect(self.on_detect)
+        s.t_test.clicked.connect(self.on_test)
+        s.t_clear.clicked.connect(self.on_clear)
+        s.seek.sliderReleased.connect(self._load_preview)
+        s.seek.valueChanged.connect(self._update_time)
+        s.preview.regions_changed.connect(self._regions_changed)
+        s.preview.band_changed.connect(lambda v: self._invalidate_clean())
+        s.btn_sample.clicked.connect(self.on_sample)
+        s.music.valueChanged.connect(lambda v: s.music_val.setText(f"{v}%"))
+        s.cta.clicked.connect(self.on_start)
+        for w in (s.wm_on, s.rmcap_on, s.burn_on, s.soft_on, s.dub_on):
+            w.toggled.connect(self._update_estimate)
+        s.wm_on.toggled.connect(s.engine.setEnabled)
+        s.dub_on.toggled.connect(lambda on: (s.voice.setEnabled(on), s.btn_sample.setEnabled(on), s.music.setEnabled(on)))
+        for seg in (s.engine, s.accuracy, s.translator):
+            seg.changed.connect(lambda _: self._update_estimate())
+
+        p = self.proc
+        p.view.changed.connect(p.preview.set_mode)
+        p.btn_cancel.clicked.connect(self.on_cancel)
+        p.btn_pause.clicked.connect(self.on_pause)
+        p.btn_open_video.clicked.connect(lambda: self.result_path and os.startfile(str(self.result_path)))
+        p.btn_show.clicked.connect(self.on_show_in_folder)
+        p.btn_again.clicked.connect(self.on_again)
+
+    # ----------------------------------------------------------- helpers
+    def _set_band(self, v):
+        self.setup.preview.caption_top = v
+        self.setup.preview.update()
+
+    def _invalidate_clean(self):
+        if self.setup.preview.cleaned is not None:
+            self.setup.preview.set_cleaned(None)
+
+    def _regions_changed(self):
+        self._invalidate_clean()
+        n = len(self.setup.preview.regions) + len(self.setup.preview.auto_boxes)
+        self.setup.wm_sub.setText(f"{n} area{'s' if n != 1 else ''} marked · AI fill, no blur")
+        self._update_estimate()
+
+    def _update_time(self):
+        if self.info:
+            t = self.info.duration * self.setup.seek.value() / 1000
+            self.setup.time_label.setText(f"{fmt_time(t)} / {fmt_time(self.info.duration)}")
+            self.setup.tracks.pos = t
+            self.setup.tracks.update()
+
+    def _busy(self, busy, text=""):
+        s = self.setup
+        for w in (s.cta, s.btn_download, s.btn_open, s.t_detect, s.t_test):
             w.setEnabled(not busy)
-        self.btn_cancel.setEnabled(busy)
+        if busy:
+            s.est.setText(text)
+            s.est_sub.setText("Working…")
+        else:
+            self._update_estimate()
 
-    def _run_bg(self, fn, on_done):
+    def _run_bg(self, fn, on_done, on_fail=None, progress=None, log=None, preview=None):
         if self.thread is not None:
-            return
+            return False
         self.cancel_event.clear()
-        self._busy(True)
+        self.pause_event.clear()
         self.thread = QThread()
         self.worker = Worker(fn)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
-        self.worker.log.connect(self.append_log)
-        self.worker.progress.connect(self.set_progress)
-
-        def done(result):
-            self._finish()
-            on_done(result)
-
-        def fail(msg):
-            self._finish()
-            self.status.setText("Error: " + msg[:200])
-            if msg != "Cancelled":
-                QMessageBox.warning(self, "Problem", msg[:1500])
-
-        self.worker.finished.connect(done)
-        self.worker.failed.connect(fail)
+        # Callbacks are stored and reached through bound methods of this window: PySide only
+        # queues a cross-thread signal onto the UI thread when the receiver is a QObject method.
+        self._cb = {"done": on_done, "fail": on_fail, "progress": progress, "log": log, "preview": preview}
+        self.worker.progress.connect(self._bg_progress)
+        self.worker.log.connect(self._bg_log)
+        self.worker.preview.connect(self._bg_preview)
+        self.worker.finished.connect(self._bg_done)
+        self.worker.failed.connect(self._bg_fail)
         self.thread.start()
+        return True
 
-    def _finish(self):
+    def _bg_finish(self):
         self.thread.quit()
         self.thread.wait()
         self.thread = None
-        self._busy(False)
 
+    def _bg_progress(self, stage, f):
+        if self._cb.get("progress"):
+            self._cb["progress"](stage, f)
+
+    def _bg_log(self, msg):
+        if self._cb.get("log"):
+            self._cb["log"](msg)
+
+    def _bg_preview(self, orig, cleaned, idx, total):
+        if self._cb.get("preview"):
+            self._cb["preview"](orig, cleaned, idx, total)
+
+    def _bg_done(self, result):
+        self._bg_finish()
+        self._cb["done"](result)
+
+    def _bg_fail(self, msg):
+        self._bg_finish()
+        if self._cb.get("fail"):
+            self._cb["fail"](msg)
+        elif msg != "Cancelled":
+            QMessageBox.warning(self, "Something went wrong", msg[:1500])
+
+    def _options(self) -> Options:
+        s = self.setup
+        engine, voice = s.voice.currentData()
+        return Options(
+            url=s.url.text().strip(), local_file=self.video_path, out_dir=self.out_dir,
+            cookies_file=self.cookies_file, cookies_browser=self.cookies_browser,
+            remove_watermark=s.wm_on.isChecked(), watermark_regions=list(s.preview.regions),
+            inpaint_engine=s.engine.value(), remove_captions=s.rmcap_on.isChecked(),
+            caption_band_top=s.preview.caption_top, burn_subs=s.burn_on.isChecked(),
+            soft_subs=s.soft_on.isChecked(), dub_audio=s.dub_on.isChecked(),
+            whisper_model=s.accuracy.value(), translator=s.translator.value(),
+            tts_engine=engine or "edge", voice=voice or "en-US-AriaNeural",
+            original_volume=s.music.value() / 100,
+        )
+
+    def _estimate(self, o: Options) -> dict:
+        """Rough per-step seconds, calibrated on a 2-core laptop CPU."""
+        info = self.info
+        if not info:
+            return {}
+        dur = max(1.0, info.duration)
+        px = info.width * info.height / (854 * 480)
+        lines = dur / 4
+        est = {"download": 0 if o.local_file else dur * 0.15}
+        speechy = o.burn_subs or o.soft_subs or o.dub_audio
+        est["speech"] = dur * {"base": 0.15, "small": 0.4, "medium": 1.1}[o.whisper_model] + 10 if speechy else 0
+        est["translate"] = (3 + lines * 0.05 if o.translator == "google" else dur * 0.3) if speechy else 0
+        est["voice"] = lines * 1.2 if o.dub_audio else 0
+        areas = (1 if o.remove_watermark else 0) + (0.7 if o.remove_captions else 0)
+        per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
+        rendering = areas > 0 or o.burn_subs
+        est["clean"] = (info.frames * (0.03 * px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
+        est["export"] = 2 + dur * 0.01
+        return est
+
+    def _update_estimate(self, *_):
+        s = self.setup
+        if self.thread is not None:
+            return
+        if not self.info:
+            s.est.setText("Estimated time appears after you load a video")
+            s.est_sub.setText("Saves as “… [EN].mp4” with .srt")
+            return
+        total = sum(self._estimate(self._options()).values())
+        s.est.setText(f"Estimated time on this PC: <b>{fmt_duration(total)}</b>")
+        s.est_sub.setText("Saves as “… [EN].mp4” with .srt")
+
+    # ------------------------------------------------------------ video
     def _set_video(self, path):
+        from .ffmpeg_utils import probe
+
         self.video_path = str(path)
-        self.lbl_file.setText(Path(path).name)
-        self.preview.regions.clear()
-        self.preview.auto_boxes.clear()
+        self.info = probe(path)
+        s = self.setup
+        s.video_title.setText(Path(path).stem)
+        i = self.info
+        s.video_meta.setText(f"{i.width}×{i.height} · {i.fps:.0f} fps · {fmt_time(i.duration)}"
+                             + ("" if i.has_audio else " · no audio"))
+        s.preview.regions.clear()
+        s.preview.auto_boxes.clear()
+        s.tracks.set_data(i.duration, [], [])
+        s.chips["download"].set_state("done")
+        s.chips["download"].text.setText("Downloaded" if "downloads" in str(path) else "Video loaded")
         self._load_preview()
+        self._update_time()
+        self._update_estimate()
 
     def _load_preview(self):
         if not self.video_path:
             return
-        from .ffmpeg_utils import probe, read_frame
+        from .ffmpeg_utils import read_frame
 
-        info = probe(self.video_path)
-        t = info.duration * self.seek.value() / 1000
-        self.preview.set_frame(read_frame(self.video_path, t))
-
-    def _cookies(self):
-        b = self.cookie_browser.currentText()
-        return self.cookie_file.text().strip(), ("" if b.startswith("(") else b)
+        t = self.info.duration * self.setup.seek.value() / 1000
+        self.setup.preview.set_frame(read_frame(self.video_path, t))
 
     # ------------------------------------------------------------ actions
     def on_open(self):
@@ -366,12 +760,13 @@ class MainWindow(QMainWindow):
             self._set_video(p)
 
     def on_download(self):
-        url = self.url.text().strip()
+        url = self.setup.url.text().strip()
         if not url:
-            QMessageBox.information(self, "Video address", "Paste a Bilibili video address first.")
+            self.setup.url.setFocus()
             return
-        out = Path(self.out_dir.text()) / "downloads"
-        cf, cb = self._cookies()
+        out = Path(self.out_dir) / "downloads"
+        cf, cb = self.cookies_file, self.cookies_browser
+        self.setup.chips["download"].set_state("active")
 
         def job(w):
             from .downloader import download
@@ -379,109 +774,369 @@ class MainWindow(QMainWindow):
             return download(url, out, w.log.emit, lambda f: w.progress.emit("Downloading", f),
                             self.cancel_event, cf or None, cb or None)
 
-        self._run_bg(job, lambda p: (self._set_video(p), self.set_progress("Downloaded", 1)))
+        def prog(_, f):
+            self.setup.est.setText(f"Downloading… {int(f * 100)}%")
+
+        def done(p):
+            self._busy(False)
+            self._set_video(p)
+
+        def fail(msg):
+            self._busy(False)
+            self.setup.chips["download"].set_state("pending")
+            if msg != "Cancelled":
+                QMessageBox.warning(self, "Download failed",
+                                    msg[:1200] + "\n\nTip: for 1080p or members-only videos pick your browser "
+                                    "login next to the Download button.")
+
+        if self._run_bg(job, done, fail, progress=prog):
+            self._busy(True, "Downloading…")
+
+    def on_view(self, mode):
+        pv = self.setup.preview
+        if mode != "original" and pv.cleaned is None and pv.frame is not None:
+            self.on_test()
+        pv.set_mode(mode)
+
+    def on_draw_mode(self, on):
+        self.setup.preview.draw_mode = on
+        self.setup.preview.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
 
     def on_clear(self):
-        self.preview.regions.clear()
-        self.preview.auto_boxes.clear()
-        self.preview.update()
+        pv = self.setup.preview
+        pv.regions.clear()
+        pv.auto_boxes.clear()
+        pv.set_cleaned(None)
+        self.setup.view.set_value("original")
+        pv.set_mode("original")
+        self._regions_changed()
 
     def on_detect(self):
         if not self.video_path:
             return
-        path = self.video_path
-        regions = list(self.preview.regions)
+        path, info, regions = self.video_path, self.info, list(self.setup.preview.regions)
 
         def job(w):
-            from .ffmpeg_utils import probe
             from .masks import detect_watermark, mask_to_boxes
 
-            w.progress.emit("Finding watermark...", 0.3)
-            m = detect_watermark(path, probe(path), regions=regions or None, log=w.log.emit)
-            self._wm_mask = m
+            m = detect_watermark(path, info, regions=regions or None, log=w.log.emit)
             return mask_to_boxes(m)
 
-        def done(_):
-            from .masks import mask_to_boxes
+        def done(boxes):
+            self._busy(False)
+            self.setup.preview.auto_boxes = boxes if not regions else []
+            if not boxes:
+                QMessageBox.information(self, "No watermark found",
+                                        "Nothing stays fixed on screen near the edges.\n"
+                                        "Use the box tool to mark the watermark yourself.")
+            self._regions_changed()
+            self.setup.preview.update()
 
-            self.preview.auto_boxes = mask_to_boxes(self._wm_mask)
-            self.preview.update()
-            self.set_progress(f"Found {len(self.preview.auto_boxes)} watermark area(s) (yellow)", 1)
+        def fail(msg):
+            self._busy(False)
+            QMessageBox.warning(self, "Detection failed", msg[:1200])
 
-        self._run_bg(job, done)
+        if self._run_bg(job, done, fail):
+            self._busy(True, "Looking for the watermark…")
 
     def on_test(self):
-        if self.preview.frame is None:
+        pv = self.setup.preview
+        if pv.frame is None:
             return
-        frame = self.preview.frame.copy()
-        regions = list(self.preview.regions)
-        path = self.video_path
-        engine = self.engine.currentData()
-        band = self.band.value()
-        rm_cap = self.chk_rmcap.isChecked()
+        frame, path, info = pv.frame.copy(), self.video_path, self.info
+        regions = list(pv.regions)
+        auto = list(pv.auto_boxes)
+        o = self._options()
 
         def job(w):
-            from .ffmpeg_utils import probe
             from .inpaint import Inpainter
             from .masks import detect_watermark
 
-            info = probe(path)
-            w.progress.emit("Building mask...", 0.2)
-            mask = detect_watermark(path, info, samples=20, regions=regions or None, log=w.log.emit)
-            if rm_cap:
+            mask = np.zeros(frame.shape[:2], np.uint8)
+            if o.remove_watermark:
+                if auto and not regions:
+                    for x, y, bw, bh in auto:
+                        mask[y:y + bh, x:x + bw] = 255
+                else:
+                    mask |= detect_watermark(path, info, samples=20, regions=regions or None, log=w.log.emit)
+            if o.remove_captions:
                 from rapidocr_onnxruntime import RapidOCR
 
-                y0 = int(info.height * band)
+                y0 = int(info.height * o.caption_band_top)
                 res, _ = RapidOCR()(frame[y0:])
                 for box, text, score in res or []:
                     if float(score) >= 0.5:
-                        pts = (np.array(box, np.float32) + [0, y0]).astype(np.int32)
-                        cv2.fillPoly(mask, [pts], 255)
-                mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
-            w.progress.emit("Inpainting...", 0.6)
-            self._test_result = Inpainter(engine, w.log.emit).inpaint(frame, mask)
-            return ""
+                        cv2.fillPoly(mask, [(np.array(box, np.float32) + [0, y0]).astype(np.int32)], 255)
+                mask = cv2.dilate(mask, np.ones((9, 9), np.uint8))
+            if not mask.any():
+                return frame
+            return Inpainter(o.inpaint_engine, w.log.emit).inpaint(frame, mask)
 
-        def done(_):
-            self.preview.set_frame(self._test_result)
-            self.set_progress("Preview of the cleaned frame (move the slider to reset)", 1)
+        def done(cleaned):
+            self._busy(False)
+            pv.set_cleaned(cleaned)
+            if pv.mode == "original":
+                self.setup.view.set_value("split")
+                pv.set_mode("split")
 
-        self._run_bg(job, done)
+        def fail(msg):
+            self._busy(False)
+            QMessageBox.warning(self, "Preview failed", msg[:1200])
 
+        if self._run_bg(job, done, fail):
+            self._busy(True, "Cleaning this frame…")
+
+    def on_sample(self):
+        engine, voice = self.setup.voice.currentData()
+        text = "Hello! This is how your video will sound in English."
+
+        def play():
+            try:
+                if engine == "offline":
+                    import pyttsx3
+
+                    e = pyttsx3.init()
+                    e.say(text)
+                    e.runAndWait()
+                    return
+                import asyncio
+                import winsound
+
+                import edge_tts
+
+                from .ffmpeg_utils import run
+
+                d = Path(tempfile.mkdtemp(prefix="voice_"))
+                asyncio.run(edge_tts.Communicate(text, voice).save(str(d / "s.mp3")))
+                run(["-i", str(d / "s.mp3"), str(d / "s.wav")])
+                winsound.PlaySound(str(d / "s.wav"), winsound.SND_FILENAME)
+            except Exception:
+                pass
+
+        threading.Thread(target=play, daemon=True).start()
+
+    # -------------------------------------------------------- processing
     def on_start(self):
-        url = self.url.text().strip()
-        if not self.video_path and not url:
-            QMessageBox.information(self, "Video", "Paste a video address or open a local file.")
+        s = self.setup
+        if not self.video_path and not s.url.text().strip():
+            s.url.setFocus()
             return
-        cf, cb = self._cookies()
-        o = Options(
-            url=url, local_file=self.video_path, out_dir=self.out_dir.text(),
-            cookies_file=cf, cookies_browser=cb,
-            remove_watermark=self.chk_wm.isChecked(),
-            watermark_regions=list(self.preview.regions),
-            inpaint_engine=self.engine.currentData(),
-            remove_captions=self.chk_rmcap.isChecked(),
-            caption_band_top=self.band.value(),
-            burn_subs=self.chk_burn.isChecked(), soft_subs=self.chk_soft.isChecked(),
-            dub_audio=self.chk_dub.isChecked(), whisper_model=self.whisper.currentText(),
-            translator=self.translator.currentData(), tts_engine=self.tts.currentData(),
-            voice=self.voice.currentText(), original_volume=self.orig_vol.value() / 100,
-        )
-        self.logbox.clear()
+        o = self._options()
+        self._est = self._estimate(o) if self.info else {}
+        p = self.proc
+        p.title.setText(s.video_title.text() if self.video_path else s.url.text().strip())
+        p.sub.setText("Live preview appears while the video is being cleaned")
+        p.preview.set_frame(None)
+        p.log.clear()
+        p.last_line.setText("")
+        p.percent.setText("0%")
+        p.eta_title.setText("Time left")
+        p.eta.setText(fmt_duration(sum(self._est.values())) if self._est else "—")
+        p.bar.setValue(0)
+        p.render_bar.setValue(0)
+        p.render_label.setText("")
+        p.btn_pause.setText("Pause")
+        p.set_finished(False)
+        self._stage_state = {k: "pending" for k, _ in STAGES}
+        self._cur = None
+        self._frac = 0.0
+        self._render_eta = None
+        self._opts = o
+        details = {"translate": "Google · free" if o.translator == "google" else "Offline",
+                   "voice": s.voice.currentText().split(" · ")[0] if o.dub_audio else "Off"}
+        for k, row in p.steps.items():
+            row.set_state("pending", details.get(k, ""))
+        if self.video_path:
+            self._set_stage("download", "done", "Local file")
+        if not o.dub_audio:
+            self._set_stage("voice", "done", "Off")
+        self.pages.setCurrentWidget(p)
+        self._set_status("Working — you can minimise this window", T.ACCENT)
+        self._t0 = time.time()
+        self._pipe = Pipeline(o, lambda m: None, lambda a, b: None, self.cancel_event, self.pause_event)
 
         def job(w):
-            return Pipeline(o, w.log.emit, w.progress.emit, self.cancel_event).run()
+            self._pipe.log = w.log.emit
+            self._pipe.progress = w.progress.emit
+            self._pipe.preview = w.preview.emit
+            return self._pipe.run()
 
-        def done(p):
-            self.set_progress("Done!", 1)
-            QMessageBox.information(self, "Finished", f"Saved:\n{p}")
+        self._run_bg(job, self._on_done, self._on_fail, progress=self._on_progress,
+                     log=self._on_log, preview=self._on_preview)
 
-        self._run_bg(job, done)
+    def _set_stage(self, key, state, detail=None):
+        self._stage_state[key] = state
+        self.proc.steps[key].set_state(state, detail)
+        self.setup.chips[key].set_state(state)
+
+    def _activate(self, key):
+        order = [k for k, _ in STAGES]
+        for k in order[:order.index(key)]:
+            if self._stage_state[k] in ("pending", "active"):
+                self._set_stage(k, "done")
+        if self._stage_state[key] != "active":
+            self._set_stage(key, "active")
+        self._cur = key
+
+    def _on_log(self, msg):
+        p = self.proc
+        p.log.appendPlainText(msg)
+        if "\n" not in msg:
+            short = msg if len(msg) <= 70 else msg[:28] + " … " + msg[-38:]
+            if msg.startswith("Finished: "):
+                short = "Saved: " + Path(msg[10:]).name
+            p.last_line.setText(short)
+        m = re.search(r"Detected language: (\w+)", msg)
+        if m:
+            lang = m.group(1)
+            self._set_stage("speech", "done", f"{LANG_NAMES.get(lang, lang)} detected")
+            if lang == "en":
+                self._set_stage("translate", "done", "Already English")
+        if msg.startswith("Translating"):
+            self._activate("translate")
+        if msg.startswith("Wrote") and "English captions" in msg:
+            self._set_stage("translate", "done", msg.replace("Wrote ", "").replace(" English captions", " lines"))
+        if "keeping original audio" in msg:
+            self._set_stage("voice", "done", "Not needed")
+
+    def _on_progress(self, stage, f):
+        key = None
+        if stage.startswith("Downloading"):
+            key = "download"
+        elif stage.startswith("Recognising"):
+            key = "speech" if self._stage_state["speech"] != "done" else "translate"
+        elif stage.startswith("Generating English voice"):
+            key = "voice"
+        elif stage.startswith(("Finding", "Rendering")):
+            key = "clean"
+        elif stage.startswith("Saving"):
+            key = "export"
+        if key is None:
+            return
+        self._activate(key)
+        if key == "clean":
+            if stage.startswith("Rendering"):
+                m = re.search(r"ETA (\d+)m(\d+)s", stage)
+                if m and f > 0.02:
+                    self._render_eta = int(m.group(1)) * 60 + int(m.group(2))
+                self.proc.steps["clean"].detail.setText(f"{int(f * 100)}%")
+                self.proc.render_bar.setValue(int(f * 1000))
+                if self.info:
+                    self.proc.render_label.setText(f"{fmt_time(self.info.duration * f)} / {fmt_time(self.info.duration)} rendered")
+            else:
+                self.proc.steps["clean"].detail.setText("Scanning…")
+                f = 0.0
+        elif key in ("download", "speech", "voice"):
+            self.proc.steps[key].detail.setText(f"{int(f * 100)}%")
+        self._frac = f
+        self._update_overall()
+
+    def _update_overall(self):
+        est = self._est or {k: 1 for k, _ in STAGES}
+        total = sum(est.values()) or 1
+        done = sum(est.get(k, 0) for k, st in self._stage_state.items() if st == "done")
+        cur = est.get(self._cur, 0) * self._frac if self._cur and self._stage_state[self._cur] == "active" else 0
+        frac = min(0.99, (done + cur) / total)
+        self.proc.percent.setText(f"{int(frac * 100)}%")
+        self.proc.bar.setValue(int(frac * 1000))
+        remaining = sum(est.get(k, 0) for k, st in self._stage_state.items() if st == "pending")
+        if self._cur == "clean" and self._render_eta is not None:
+            remaining += self._render_eta
+        elif self._cur:
+            remaining += est.get(self._cur, 0) * (1 - self._frac)
+        self.proc.eta.setText(fmt_duration(remaining))
+
+    def _on_preview(self, orig, cleaned, idx, total):
+        p = self.proc
+        p.preview.set_frame(orig, cleaned)
+        p.sub.setText(f"Live preview · frame {idx + 1:,} of {total:,}")
+
+    def _on_done(self, path):
+        self.result_path = Path(path)
+        for k, _ in STAGES:
+            if self._stage_state[k] != "done":
+                self._set_stage(k, "done")
+        self._set_stage("export", "done", self.result_path.suffix.upper()[1:])
+        self._set_stage("clean", "done", "Done")
+        if self._opts.dub_audio and self.proc.steps["voice"].detail.text().endswith("%"):
+            self._set_stage("voice", "done", self.setup.voice.currentText().split(" · ")[0])
+        p = self.proc
+        p.percent.setText("100%")
+        p.bar.setValue(1000)
+        p.eta_title.setText("Total time")
+        p.eta.setText(fmt_duration(time.time() - self._t0).replace("≈ ", ""))
+        p.render_bar.setValue(1000)
+        p.set_finished(True)
+        self._set_status("Finished", T.GREEN)
+        if self._pipe.eng_segs and self.info:
+            self.setup.tracks.set_data(self.info.duration, [(s.start, s.end) for s in self._pipe.eng_segs])
+        QApplication.alert(self)
+
+    def _on_fail(self, msg):
+        p = self.proc
+        if self._cur:
+            self._set_stage(self._cur, "error", "Cancelled" if msg == "Cancelled" else "Failed")
+        self._set_status("Cancelled" if msg == "Cancelled" else "Stopped by an error", T.RED)
+        p.set_finished(True)
+        p.btn_open_video.setVisible(False)
+        p.btn_show.setVisible(False)
+        p.btn_again.setText("Back")
+        if msg != "Cancelled":
+            p.last_line.setText(msg[:300])
+            QMessageBox.warning(self, "Something went wrong", msg[:1500])
+
+    def on_cancel(self):
+        self.pause_event.clear()
+        self.cancel_event.set()
+        self._set_status("Cancelling…", T.AMBER)
+
+    def on_pause(self):
+        p = self.proc
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            p.btn_pause.setText("Pause")
+            self._set_status("Working — you can minimise this window", T.ACCENT)
+        else:
+            self.pause_event.set()
+            p.btn_pause.setText("Resume")
+            self._set_status("Paused", T.AMBER)
+
+    def on_show_in_folder(self):
+        import subprocess
+
+        if self.result_path:
+            subprocess.Popen(["explorer", "/select,", str(self.result_path)])
+
+    def on_again(self):
+        self.proc.btn_again.setText("New video")
+        self._set_status(None)
+        src = getattr(self, "_pipe", None) and self._pipe.source
+        if src and not self.video_path:
+            self._set_video(src)  # a URL run: keep the downloaded file loaded for re-runs
+        for k, chip in self.setup.chips.items():
+            chip.set_state("done" if k == "download" and self.video_path else "pending")
+        self.pages.setCurrentWidget(self.setup)
+        self._update_estimate()
+
+    def closeEvent(self, e):
+        if self.thread is not None:
+            r = QMessageBox.question(self, "Stop processing?", "A video is still being processed. Stop it and quit?")
+            if r != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.pause_event.clear()
+            self.cancel_event.set()
+            self.thread.quit()
+            self.thread.wait(3000)
+        e.accept()
 
 
 def main():
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication([])
     app.setStyle("Fusion")
+    app.setFont(T.font(10))
+    app.setStyleSheet(T.stylesheet())
     w = MainWindow()
     w.show()
     app.exec()

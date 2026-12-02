@@ -19,3 +19,6 @@ output/
 # Secrets
 cookies.txt
 *.cookies
+
+# Generated UI images
+app/ui/assets/
