@@ -33,6 +33,7 @@ Double-click `run.bat` (the first run installs the components, a few minutes).
 | Speech recognition | faster-whisper (Whisper, MIT) | runs locally on the CPU |
 | Translation | Google Translate's free public endpoint (no key), or Whisper offline translate | automatic fallback to offline |
 | English voice | Microsoft Edge neural voices (edge-tts, free) or offline Windows voices | lines are time-fitted to the original speech |
+| Background music | UVR MDX-Net Kim_Vocal_2 (free ONNX, CPU) | removes the original speaker's voice so only music/sounds stay under the English voice |
 | Final video | x264 CRF 16 (visually lossless) | English captions drawn at full resolution, so no blur |
 
 ## Speed

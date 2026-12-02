@@ -35,7 +35,7 @@ class Options:
     translator: str = "google"  # "google" (free) | "whisper" (offline)
     tts_engine: str = "edge"  # "edge" (free) | "offline"
     voice: str = "en-US-AriaNeural"
-    original_volume: float = 0.12  # original audio kept quietly under the dub (music/ambience)
+    original_volume: float = 0.5  # music/ambience (original voice removed) kept under the dub
     crf: int = 16  # x264 quality: 16 is visually lossless
 
 
@@ -107,13 +107,28 @@ class Pipeline:
 
             self.progress("Generating English voice", 0)
             self.log("Generating English voice-over...")
+            keep_music = o.original_volume > 0
+            share = 0.35 if keep_music else 1.0  # progress share of the voice synthesis
             dub = synthesize_track(eng_segs, info.duration, o.tts_engine, o.voice, self.log,
-                                   lambda f: self.progress("Generating English voice", f), self.cancel)
+                                   lambda f: self.progress("Generating English voice", f * share), self.cancel)
             self._check()
-            orig_audio = ff.decode_audio(src, SR, 2)
-            n = max(len(dub), len(orig_audio))
+            n = len(dub)
             mix = np.zeros((n, 2), np.float32)
-            mix[: len(orig_audio)] += orig_audio * o.original_volume
+            if keep_music:
+                # keep the music/ambience but not the original speaker's voice
+                from .separate import SR as SEP_SR, remove_vocals
+
+                self.log("Removing the original voice from the soundtrack (keeps the music)...")
+                music = remove_vocals(ff.decode_audio(src, SEP_SR, 2), self.log,
+                                      lambda f: self.progress("Generating English voice", share + (1 - share) * f),
+                                      self.cancel)
+                self._check()
+                music_wav = work / "music.wav"
+                ff.write_wav(music_wav, music, SEP_SR)
+                orig_audio = ff.decode_audio(music_wav, SR, 2)
+                if len(orig_audio) > n:
+                    mix = np.zeros((len(orig_audio), 2), np.float32)
+                mix[: len(orig_audio)] += orig_audio * o.original_volume
             mix[: len(dub)] += dub[:, None] * 0.95
             peak = float(np.abs(mix).max() or 1.0)
             if peak > 0.99:

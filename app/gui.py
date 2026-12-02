@@ -250,14 +250,15 @@ class SetupPage(QWidget):
         l3.addLayout(vrow)
         mrow = QHBoxLayout()
         mrow.addWidget(label("Keep background music", "muted"), 1)
-        self.music_val = label("12%")
+        self.music_val = label("50%")
         mrow.addWidget(self.music_val)
         l3.addLayout(mrow)
         self.music = QSlider(Qt.Horizontal)
         self.music.setObjectName("green")
-        self.music.setRange(0, 60)
-        self.music.setValue(12)
+        self.music.setRange(0, 100)
+        self.music.setValue(50)
         self.music.setAccessibleName("Keep background music")
+        self.music.setToolTip("The original speaker's voice is removed; only music and sounds are kept.\n0% = English voice only.")
         l3.addWidget(self.music)
         self.accuracy = Segmented([("Fast", "base"), ("Balanced", "small"), ("Best", "medium")], current="small", compact=True)
         self.accuracy.setFixedWidth(220)
@@ -705,7 +706,7 @@ class MainWindow(QMainWindow):
         speechy = o.burn_subs or o.soft_subs or o.dub_audio
         est["speech"] = dur * {"base": 0.15, "small": 0.4, "medium": 1.1}[o.whisper_model] + 10 if speechy else 0
         est["translate"] = (3 + lines * 0.05 if o.translator == "google" else dur * 0.3) if speechy else 0
-        est["voice"] = lines * 1.2 if o.dub_audio else 0
+        est["voice"] = (lines * 1.2 + (dur * 3.0 if o.original_volume > 0 else 0)) if o.dub_audio else 0
         areas = (1 if o.remove_watermark else 0) + (0.7 if o.remove_captions else 0)
         per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
         rendering = areas > 0 or o.burn_subs
