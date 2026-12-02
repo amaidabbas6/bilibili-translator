@@ -143,11 +143,14 @@ class Inpainter:
         rects = []
         for x, y, w, h in boxes:
             if not square:
-                # one rectangular crop per area (MI-GAN handles any shape): 1 model call
-                mg = max(h, 32)
-                x0, y0 = max(0, x - mg), max(0, y - mg)
-                x1, y1 = min(W, x + w + mg), min(H, y + h + mg)
-                rects.append((x0, y0, x1 - x0, y1 - y0, (x, y, w, h)))
+                # One crop per area (1 model call). MI-GAN resizes its input to 512x512, so a
+                # thin strip around a caption line would be squashed and fill as pale stripes:
+                # give it tall context above/below so the crop is close to square.
+                cw = min(W, w + 2 * max(h, 32))
+                ch = min(H, max(h + 64, int(w * 0.8)))
+                x0 = int(np.clip(x + w // 2 - cw // 2, 0, W - cw))
+                y0 = int(np.clip(y + h // 2 - ch // 2, 0, H - ch))
+                rects.append((x0, y0, cw, ch, None))
                 continue
             side = int(min(max(h * 3, 192, min(w, h * 6)), H, W))
             core = max(1, int(side * 0.6))  # mask part handled per tile
@@ -171,10 +174,15 @@ class Inpainter:
         if self.engine not in MODELS:
             return cv2.inpaint(out, (mask > 0).astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
 
-        for x0, y0, cw, ch, (tx, ty, tw, th) in self._crop_rects(mask, square=self.engine == "lama"):
-            sub_mask = np.zeros((ch, cw), np.uint8)
-            region = mask[ty:ty + th, tx:tx + tw]
-            sub_mask[ty - y0:ty - y0 + th, tx - x0:tx - x0 + tw] = region
+        for x0, y0, cw, ch, part in self._crop_rects(mask, square=self.engine == "lama"):
+            if part is None:
+                # every hole inside the crop: the model must never see half-erased text
+                sub_mask = np.ascontiguousarray(mask[y0:y0 + ch, x0:x0 + cw])
+                tx, ty = x0, y0
+            else:
+                tx, ty, tw, th = part
+                sub_mask = np.zeros((ch, cw), np.uint8)
+                sub_mask[ty - y0:ty - y0 + th, tx - x0:tx - x0 + tw] = mask[ty:ty + th, tx:tx + tw]
             if not sub_mask.any():
                 continue
             crop = out[y0:y0 + ch, x0:x0 + cw]

@@ -1,6 +1,7 @@
 """Draw English captions directly onto full-resolution frames (crisp, no re-scaling)."""
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from pathlib import Path
 
@@ -52,6 +53,9 @@ class CaptionRenderer:
         dummy = ImageDraw.Draw(Image.new("L", (1, 1)))
         text = self._wrap(self.segs[i].text, dummy)
         l, t, r, b = dummy.multiline_textbbox((0, 0), text, font=self.font, stroke_width=self.stroke, align="center")
+        # Pillow 12+ measures in fractional pixels; image sizes must be whole pixels
+        l, t = math.floor(l), math.floor(t)
+        r, b = math.ceil(r), math.ceil(b)
         img = Image.new("RGBA", (r - l + 4, b - t + 4), (0, 0, 0, 0))
         ImageDraw.Draw(img).multiline_text(
             (2 - l, 2 - t), text, font=self.font, fill=(255, 255, 255, 255),

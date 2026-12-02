@@ -1,4 +1,4 @@
-"""Find what to remove: static watermarks and burned-in captions."""
+﻿"""Find what to remove: static watermarks and burned-in captions."""
 from __future__ import annotations
 
 from bisect import bisect_right
@@ -124,9 +124,16 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
         res, _ = ocr(small)
         polys = []
         for box, text, score in res or []:
-            if float(score) < 0.5 or len(str(text).strip()) == 0:
+            if float(score) < 0.3 or len(str(text).strip()) == 0:
                 continue
-            polys.append((np.array(box, np.float32) / scale + [0, y0]).astype(np.int32))
+            pts = np.array(box, np.float32) / scale + [0, y0]
+            # Widen each line by ~1 character per side: short leading/trailing pieces such as
+            # "ä¸€ã€" are often read as separate low-confidence boxes and would be left behind.
+            x0, y0b = pts.min(axis=0)
+            x1, y1b = pts.max(axis=0)
+            pad = (y1b - y0b) * 2.5
+            x0, x1 = max(0, x0 - pad), min(W - 1, x1 + pad)
+            polys.append(np.array([[x0, y0b], [x1, y0b], [x1, y1b], [x0, y1b]], np.int32))
         if polys:
             found += 1
         times.append(k / sample_fps)
