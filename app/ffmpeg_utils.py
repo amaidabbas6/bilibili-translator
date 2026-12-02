@@ -93,15 +93,20 @@ def iter_frames(path: str | Path, info: VideoInfo, vf: str | None = None, size=N
     args = ["-i", str(path)]
     if vf:
         args += ["-vf", vf]
-    args += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-vsync", "passthrough", "pipe:1"]
+    args += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-fps_mode", "passthrough", "pipe:1"]
     proc = popen(args, stdout=subprocess.PIPE)
     n = w * h * 3
+    count = 0
     try:
         while True:
             buf = proc.stdout.read(n)
             if len(buf) < n:
                 break
+            count += 1
             yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+        if count == 0:
+            proc.wait()
+            raise RuntimeError("ffmpeg decoded no frames:\n" + proc.stderr.read().decode("utf-8", "replace")[-1500:])
     finally:
         proc.stdout.close()
         proc.kill()

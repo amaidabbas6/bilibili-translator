@@ -8,6 +8,5 @@ onnxruntime
 huggingface_hub
 rapidocr-onnxruntime
 faster-whisper
-deep-translator
 edge-tts
 pyttsx3

@@ -23,7 +23,7 @@ class Options:
     # watermark
     remove_watermark: bool = True
     watermark_regions: list = field(default_factory=list)  # [(x, y, w, h)] in video pixels
-    inpaint_engine: str = "lama"  # "lama" (sharp AI fill) | "opencv" (fast)
+    inpaint_engine: str = "migan"  # "migan" (sharp AI fill) | "lama" (best, slow) | "opencv" (fast)
     # burned-in (original language) captions
     remove_captions: bool = True
     caption_band_top: float = 0.62  # captions searched from this height ratio to the bottom

@@ -23,18 +23,28 @@ Double-click `run.bat` (the first run installs the components, a few minutes).
 | Step | Tool | Notes |
 |---|---|---|
 | Download | yt-dlp + ffmpeg | best quality video + audio, no re-encode |
-| Watermark / caption removal | **LaMa** inpainting (ONNX, Apache-2.0) | fills the hole with matching texture instead of blur; only masked pixels change; temporal cache prevents flicker |
+| Watermark / caption removal | **MI-GAN** inpainting (ONNX, MIT) — or **LaMa** (Apache-2.0) for best quality | fills the hole with matching texture instead of blur; only masked pixels change; temporal cache prevents flicker |
 | Find burned-in captions | RapidOCR (PaddleOCR models, ONNX) | tight per-line text masks, 4 checks per second |
 | Speech recognition | faster-whisper (Whisper, MIT) | runs locally on the CPU |
-| Translation | Google Translate free endpoint, or Whisper offline translate | automatic fallback to offline |
+| Translation | Google Translate's free public endpoint (no key), or Whisper offline translate | automatic fallback to offline |
 | English voice | Microsoft Edge neural voices (edge-tts, free) or offline Windows voices | lines are time-fitted to the original speech |
 | Final video | x264 CRF 16 (visually lossless) | English captions drawn at full resolution, so no blur |
 
 ## Speed
 
-This PC has no NVIDIA GPU, so AI inpainting runs on the CPU. Only small crops around the logo/text
-are processed and unchanged areas are reused between frames, but long videos can still take a while.
-For a quick result pick **OpenCV (fast, softer)** as the engine. Whisper `small` is a good balance;
-`medium` is more accurate but slower.
+AI inpainting runs on the CPU. Only the area around the logo/text is processed, and the fill is
+reused between frames while the background there doesn't change.
 
-Models are downloaded once into the `models` folder (LaMa ~208 MB, Whisper small ~460 MB).
+Measured on an Intel i5-7300U (2 cores, 2017 laptop):
+
+| Engine | Time per removal area per frame |
+|---|---|
+| MI-GAN (default) | ~2 s |
+| LaMa | ~20 s |
+| OpenCV | < 0.05 s (softer fill) |
+
+So a video with a watermark *and* burned-in captions costs roughly 4 s per changed frame with MI-GAN.
+Long videos are an overnight job on such a laptop; a recent desktop CPU is several times faster.
+Use **OpenCV** for a quick draft. Whisper `small` is a good speech-model balance; `medium` is more accurate but slower.
+
+Models are downloaded once into the `models` folder (MI-GAN ~28 MB, LaMa ~208 MB if chosen, Whisper small ~460 MB).

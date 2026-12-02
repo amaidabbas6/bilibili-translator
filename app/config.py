@@ -15,6 +15,8 @@ os.environ.setdefault("HF_HOME", str(MODELS_DIR / "hf"))
 
 LAMA_REPO = "Carve/LaMa-ONNX"
 LAMA_FILE = "lama_fp32.onnx"
+MIGAN_REPO = "andraniksargsyan/migan"  # MI-GAN by Picsart AI Research, MIT licence
+MIGAN_FILE = "migan_pipeline_v2.onnx"
 
 # Free Microsoft Edge neural voices (no API key, no cost).
 EDGE_VOICES = [

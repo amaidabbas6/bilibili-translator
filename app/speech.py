@@ -1,7 +1,7 @@
 """Speech recognition + translation to English (free models only).
 
 * Recognition: faster-whisper (OpenAI Whisper weights, MIT licence) running locally.
-* Translation:  "google"  -> free Google Translate web endpoint via deep-translator
+* Translation:  "google"  -> free Google Translate web endpoint (no key)
                             (no key, no cost; falls back to Whisper if it fails)
                 "whisper" -> Whisper's own built-in X->English translation, fully offline.
 """
@@ -28,10 +28,10 @@ def _load_model(size: str, log):
                         download_root=str(MODELS_DIR / "whisper"))
 
 
-def _run(model, wav, task, language, progress, cancel_event, duration):
+def _run(model, audio, task, language, progress, cancel_event, duration):
     segs, info = model.transcribe(
-        str(wav), task=task, language=language, vad_filter=True, beam_size=5,
-        condition_on_previous_text=False,
+        audio, task=task, language=language, vad_filter=True, beam_size=5,
+        condition_on_previous_text=False, word_timestamps=True,
     )
     out = []
     for s in segs:
@@ -39,7 +39,11 @@ def _run(model, wav, task, language, progress, cancel_event, duration):
             break
         t = s.text.strip()
         if t:
-            out.append(Segment(float(s.start), float(s.end), t))
+            # word timings are much tighter than segment timings -> captions/dub in sync
+            words = [w for w in (s.words or []) if w.word.strip()]
+            start = float(words[0].start) if words else float(s.start)
+            end = float(words[-1].end) if words else float(s.end)
+            out.append(Segment(start, max(end, start + 0.3), t))
         if progress and duration:
             progress(min(1.0, s.end / duration))
     return out, info
@@ -48,6 +52,10 @@ def _run(model, wav, task, language, progress, cancel_event, duration):
 def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, progress=None,
                              cancel_event=None, duration: float = 0.0):
     """Return (source_language, original_segments, english_segments)."""
+    from .ffmpeg_utils import decode_audio
+
+    # decode with our ffmpeg (faster-whisper's own loader breaks with newer PyAV)
+    wav = decode_audio(wav, 16000, 1)[:, 0]
     model = _load_model(model_size, log)
     log("Recognising speech...")
     orig, info = _run(model, wav, "transcribe", None, progress, cancel_event, duration)
@@ -68,23 +76,61 @@ def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, p
     return lang, orig, eng
 
 
-def _google_translate(segs, lang, log):
-    from deep_translator import GoogleTranslator
+class _Google:
+    """Google Translate's free public endpoint (the one browser extensions use). No key, no cost."""
 
-    src = {"zh": "zh-CN"}.get(lang, lang)
-    try:
-        tr = GoogleTranslator(source=src, target="en")
-    except Exception:
-        tr = GoogleTranslator(source="auto", target="en")
+    URL = "https://translate.googleapis.com/translate_a/single"
+
+    def __init__(self, source: str):
+        self.source = source
+
+    def translate(self, text: str) -> str:
+        import json
+        import urllib.parse
+        import urllib.request
+
+        data = urllib.parse.urlencode(
+            {"client": "gtx", "sl": self.source, "tl": "en", "dt": "t", "q": text}).encode()
+        req = urllib.request.Request(self.URL, data=data, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            js = json.loads(r.read().decode("utf-8"))
+        return "".join(part[0] for part in js[0] if part and part[0])
+
+
+def _google_translate(segs, lang, log):
+    import time
+
+    tr = _Google({"zh": "zh-CN"}.get(lang, lang))
     log(f"Translating {len(segs)} captions to English (Google, free)...")
-    out = []
-    batch = 40
-    for i in range(0, len(segs), batch):
-        chunk = segs[i:i + batch]
-        results = tr.translate_batch([s.text for s in chunk])
-        for s, r in zip(chunk, results):
-            out.append(Segment(s.start, s.end, (r or s.text).strip()))
-    return out
+    # Send many lines per request (one per line); keeps us far below the free rate limit.
+    texts = [s.text.replace("\n", " ") for s in segs]
+    results: list[str] = []
+    i = 0
+    while i < len(texts):
+        chunk = []
+        size = 0
+        while i + len(chunk) < len(texts) and size + len(texts[i + len(chunk)]) + 1 < 4000:
+            size += len(texts[i + len(chunk)]) + 1
+            chunk.append(texts[i + len(chunk)])
+        if not chunk:  # a single very long line
+            chunk = [texts[i][:4000]]
+        for attempt in range(4):
+            try:
+                res = (tr.translate("\n".join(chunk)) or "").split("\n")
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(2 * (attempt + 1))
+        if len(res) != len(chunk):  # line breaks merged by the translator: go line by line
+            res = []
+            for t in chunk:
+                res.append(tr.translate(t) or t)
+                time.sleep(0.3)
+        results += res
+        i += len(chunk)
+        time.sleep(0.5)
+    return [Segment(s.start, s.end, (r or s.text).strip()) for s, r in zip(segs, results)]
 
 
 # ------------------------------------------------------------------ SRT

@@ -207,8 +207,9 @@ class MainWindow(QMainWindow):
         self.chk_wm.setChecked(True)
         wl.addRow(self.chk_wm)
         self.engine = QComboBox()
-        self.engine.addItem("LaMa AI inpainting (sharp, recommended)", "lama")
-        self.engine.addItem("OpenCV (fast, softer)", "opencv")
+        self.engine.addItem("MI-GAN AI fill (sharp, recommended)", "migan")
+        self.engine.addItem("LaMa AI fill (best, very slow on CPU)", "lama")
+        self.engine.addItem("OpenCV (fastest, softer)", "opencv")
         wl.addRow("Engine:", self.engine)
         wl.addRow(QLabel("Tip: drag red boxes on the preview around the logo.\n"
                          "No boxes = automatic search along the edges."))

@@ -21,20 +21,27 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .config import LAMA_FILE, LAMA_REPO, MODELS_DIR
+from .config import LAMA_FILE, LAMA_REPO, MIGAN_FILE, MIGAN_REPO, MODELS_DIR
 
 LAMA_SIZE = 512
 
 
-def lama_model_path(log=print) -> str:
-    local = MODELS_DIR / LAMA_FILE
+MODELS = {
+    # engine: (repo, file, size note)
+    "migan": (MIGAN_REPO, MIGAN_FILE, "~28 MB"),
+    "lama": (LAMA_REPO, LAMA_FILE, "~208 MB"),
+}
+
+
+def model_path(engine: str, log=print) -> str:
+    repo, fname, size = MODELS[engine]
+    local = MODELS_DIR / fname
     if local.exists():
         return str(local)
-    log("Downloading LaMa inpainting model (~208 MB, one time)...")
+    log(f"Downloading {engine.upper()} inpainting model ({size}, one time)...")
     from huggingface_hub import hf_hub_download
 
-    p = hf_hub_download(LAMA_REPO, LAMA_FILE, local_dir=str(MODELS_DIR))
-    return p
+    return hf_hub_download(repo, fname, local_dir=str(MODELS_DIR))
 
 
 @dataclass
@@ -52,10 +59,10 @@ class TemporalCache:
 
 
 class Inpainter:
-    def __init__(self, engine: str = "lama", log=print):
+    def __init__(self, engine: str = "migan", log=print):
         self.engine = engine
         self.sess = None
-        if engine == "lama":
+        if engine in MODELS:
             import onnxruntime as ort
 
             so = ort.SessionOptions()
@@ -63,8 +70,22 @@ class Inpainter:
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             providers = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider")
                          if p in ort.get_available_providers()] + ["CPUExecutionProvider"]
-            self.sess = ort.InferenceSession(lama_model_path(log), so, providers=providers)
+            self.sess = ort.InferenceSession(model_path(engine, log), so, providers=providers)
             self._in_names = [i.name for i in self.sess.get_inputs()]
+
+    def _fill(self, crop_bgr: np.ndarray, crop_mask: np.ndarray) -> np.ndarray:
+        return self._migan(crop_bgr, crop_mask) if self.engine == "migan" else self._lama(crop_bgr, crop_mask)
+
+    # ---------------------------------------------------------------- MI-GAN
+    def _migan(self, crop_bgr: np.ndarray, crop_mask: np.ndarray) -> np.ndarray:
+        """MI-GAN pipeline: uint8 NCHW RGB in/out; mask 255 = keep, 0 = fill."""
+        img = np.ascontiguousarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)[None])
+        keep = np.where(crop_mask > 0, 0, 255).astype(np.uint8)[None, None]
+        feeds = {}
+        for name in self._in_names:
+            feeds[name] = keep if "mask" in name.lower() else img
+        out = self.sess.run(None, feeds)[0][0].transpose(1, 2, 0)
+        return cv2.cvtColor(np.ascontiguousarray(out.astype(np.uint8)), cv2.COLOR_RGB2BGR)
 
     # ------------------------------------------------------------------ LaMa
     def _lama(self, crop_bgr: np.ndarray, crop_mask: np.ndarray) -> np.ndarray:
@@ -86,8 +107,12 @@ class Inpainter:
 
     # --------------------------------------------------------------- regions
     @staticmethod
-    def _crop_rects(mask: np.ndarray):
-        """Square crops (x, y, side) that cover every mask component with context."""
+    def _crop_rects(mask: np.ndarray, square: bool = True):
+        """Crops (x0, y0, w, h, mask_part) covering every mask area with context.
+
+        ``square`` tiles areas into squares (LaMa needs ~square input); otherwise one
+        rectangle per area is returned.
+        """
         H, W = mask.shape
         n, _, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), 8)
         boxes = [stats[i, :4] for i in range(1, n) if stats[i, 4] > 0]
@@ -117,6 +142,13 @@ class Inpainter:
             boxes = out
         rects = []
         for x, y, w, h in boxes:
+            if not square:
+                # one rectangular crop per area (MI-GAN handles any shape): 1 model call
+                mg = max(h, 32)
+                x0, y0 = max(0, x - mg), max(0, y - mg)
+                x1, y1 = min(W, x + w + mg), min(H, y + h + mg)
+                rects.append((x0, y0, x1 - x0, y1 - y0, (x, y, w, h)))
+                continue
             side = int(min(max(h * 3, 192, min(w, h * 6)), H, W))
             core = max(1, int(side * 0.6))  # mask part handled per tile
             xs = list(range(x, x + w, core)) or [x]
@@ -127,7 +159,7 @@ class Inpainter:
                     cx, cy = tx + cw // 2, ty + ch // 2
                     x0 = int(np.clip(cx - side // 2, 0, W - side))
                     y0 = int(np.clip(cy - side // 2, 0, H - side))
-                    rects.append((x0, y0, side, (tx, ty, cw, ch)))
+                    rects.append((x0, y0, side, side, (tx, ty, cw, ch)))
         return rects
 
     # ------------------------------------------------------------------ main
@@ -136,21 +168,21 @@ class Inpainter:
         if mask is None or not mask.any():
             return frame
         out = frame.copy()
-        if self.engine != "lama":
+        if self.engine not in MODELS:
             return cv2.inpaint(out, (mask > 0).astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
 
-        for x0, y0, side, (tx, ty, tw, th) in self._crop_rects(mask):
-            sub_mask = np.zeros((side, side), np.uint8)
+        for x0, y0, cw, ch, (tx, ty, tw, th) in self._crop_rects(mask, square=self.engine == "lama"):
+            sub_mask = np.zeros((ch, cw), np.uint8)
             region = mask[ty:ty + th, tx:tx + tw]
             sub_mask[ty - y0:ty - y0 + th, tx - x0:tx - x0 + tw] = region
             if not sub_mask.any():
                 continue
-            crop = out[y0:y0 + side, x0:x0 + side]
+            crop = out[y0:y0 + ch, x0:x0 + cw]
 
             # context ring = pixels just outside the hole; if unchanged, reuse the old fill
             ring_mask = cv2.dilate(sub_mask, np.ones((15, 15), np.uint8)) & ~cv2.dilate(sub_mask, np.ones((5, 5), np.uint8))
             ring = crop[ring_mask > 0].astype(np.int16)
-            key = (x0, y0, side, tx, ty)
+            key = (x0, y0, cw, ch, tx, ty)
             sig = hash(sub_mask.tobytes())
             patch = None
             if cache is not None:
@@ -159,14 +191,14 @@ class Inpainter:
                     if float(np.abs(e.ring - ring).mean()) < cache.threshold:
                         patch = e.patch
             if patch is None:
-                patch = self._lama(crop, sub_mask)
+                patch = self._fill(crop, sub_mask)
                 if cache is not None:
                     cache.entries[key] = _CacheEntry(ring, sig, patch)
 
-            # feathered paste: only the hole (+2px) changes, edges blend seamlessly
-            alpha = cv2.dilate(sub_mask, np.ones((5, 5), np.uint8)).astype(np.float32) / 255.0
-            alpha = cv2.GaussianBlur(alpha, (5, 5), 0)
+            # feathered paste: only the hole (+4px) changes, edges blend seamlessly
+            alpha = cv2.dilate(sub_mask, np.ones((9, 9), np.uint8)).astype(np.float32) / 255.0
+            alpha = cv2.GaussianBlur(alpha, (9, 9), 0)
             alpha = np.maximum(alpha, (sub_mask > 0).astype(np.float32))[..., None]
             blended = crop.astype(np.float32) * (1 - alpha) + patch.astype(np.float32) * alpha
-            out[y0:y0 + side, x0:x0 + side] = blended.astype(np.uint8)
+            out[y0:y0 + ch, x0:x0 + cw] = blended.astype(np.uint8)
         return out

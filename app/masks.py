@@ -45,14 +45,16 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
         allowed[:, -bw // 2:] = 255
     static &= allowed
 
-    # strokes -> solid glyphs, then drop specks
+    # strokes -> words, drop specks, then cover each piece with a padded solid box:
+    # edge detection misses the soft outline/shadow of a logo, which would leave a ghost.
     static = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(static, 8)
     clean = np.zeros_like(static)
+    pad = max(4, H // 120)
     for i in range(1, n):
-        if stats[i, cv2.CC_STAT_AREA] >= 40:
-            clean[lab == i] = 255
-    clean = cv2.dilate(clean, np.ones((7, 7), np.uint8))
+        x, y, w, h, area = stats[i]
+        if area >= 40:
+            clean[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad] = 255
     # a user-drawn box with nothing detected inside -> remove the whole box
     if regions:
         for x, y, w, h in regions:
