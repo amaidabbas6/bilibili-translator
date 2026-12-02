@@ -42,7 +42,13 @@ def download(
 
     opts = {
         # Highest quality video + audio; merged into MP4 so nothing is re-encoded.
-        "format": "bv*+ba/b",
+        # Prefer H.264 (fastest to decode/process, plays everywhere), else any codec.
+        "format": "bv*[vcodec^=avc1]+ba/bv*+ba/b",
+        # Bilibili's overseas CDN (Akamai mirror) answers 403 to open-ended requests and only
+        # serves bounded byte ranges, so download in fixed-size chunks.
+        "http_chunk_size": 5 * 1024 * 1024,
+        "retries": 10,
+        "fragment_retries": 10,
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / "%(title).80B [%(id)s].%(ext)s"),
         "ffmpeg_location": ffmpeg_exe(),
@@ -52,8 +58,8 @@ def download(
         "writesubtitles": True,  # Bilibili CC subtitles when available
         "subtitleslangs": ["all", "-danmaku"],
         "quiet": True,
+        "noprogress": True,  # the app shows its own progress; the windowed app has no console
         "no_warnings": True,
-        "http_headers": {"Referer": "https://www.bilibili.com/"},
     }
     if cookies_file:
         opts["cookiefile"] = cookies_file
