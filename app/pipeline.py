@@ -1,0 +1,205 @@
+"""End-to-end processing: download -> speech -> English captions/dub -> clean video -> final MP4."""
+from __future__ import annotations
+
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from . import ffmpeg_utils as ff
+from .downloader import Cancelled, download
+
+
+@dataclass
+class Options:
+    url: str = ""
+    local_file: str = ""
+    out_dir: str = ""
+    cookies_file: str = ""
+    cookies_browser: str = ""
+    # watermark
+    remove_watermark: bool = True
+    watermark_regions: list = field(default_factory=list)  # [(x, y, w, h)] in video pixels
+    inpaint_engine: str = "lama"  # "lama" (sharp AI fill) | "opencv" (fast)
+    # burned-in (original language) captions
+    remove_captions: bool = True
+    caption_band_top: float = 0.62  # captions searched from this height ratio to the bottom
+    # English captions + audio
+    burn_subs: bool = True
+    soft_subs: bool = True
+    dub_audio: bool = True
+    whisper_model: str = "small"
+    translator: str = "google"  # "google" (free) | "whisper" (offline)
+    tts_engine: str = "edge"  # "edge" (free) | "offline"
+    voice: str = "en-US-AriaNeural"
+    original_volume: float = 0.12  # original audio kept quietly under the dub (music/ambience)
+    crf: int = 16  # x264 quality: 16 is visually lossless
+
+
+class Pipeline:
+    def __init__(self, opts: Options, log: Callable[[str], None],
+                 progress: Callable[[str, float], None], cancel_event):
+        self.o = opts
+        self.log = log
+        self.progress = progress
+        self.cancel = cancel_event
+
+    def _check(self):
+        if self.cancel.is_set():
+            raise Cancelled()
+
+    # ------------------------------------------------------------------ run
+    def run(self) -> Path:
+        o = self.o
+        out_dir = Path(o.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. source video
+        if o.local_file:
+            src = Path(o.local_file)
+        else:
+            self.progress("Downloading", 0)
+            src = download(o.url, out_dir / "downloads", self.log,
+                           lambda f: self.progress("Downloading", f), self.cancel,
+                           o.cookies_file or None, o.cookies_browser or None)
+        self._check()
+        info = ff.probe(src)
+        self.log(f"Video: {info.width}x{info.height} @ {info.fps:.2f} fps, {info.duration:.1f}s")
+        work = out_dir / "work" / src.stem[:60]
+        work.mkdir(parents=True, exist_ok=True)
+
+        # 2. speech -> English text
+        eng_segs, lang = [], None
+        need_speech = (o.burn_subs or o.soft_subs or o.dub_audio) and info.has_audio
+        if need_speech:
+            from .speech import transcribe_and_translate, write_srt
+
+            wav16 = work / "speech16k.wav"
+            ff.run(["-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(wav16)])
+            self.progress("Recognising speech", 0)
+            lang, orig, eng_segs = transcribe_and_translate(
+                wav16, o.whisper_model, o.translator, self.log,
+                lambda f: self.progress("Recognising speech", f), self.cancel, info.duration)
+            self._check()
+            write_srt(orig, out_dir / f"{src.stem}.{lang}.srt")
+            write_srt(eng_segs, out_dir / f"{src.stem}.en.srt")
+            self.log(f"Wrote {len(eng_segs)} English captions")
+
+        # 3. English audio
+        audio_path = None  # None -> keep original audio stream
+        if o.dub_audio and eng_segs and lang != "en":
+            from .tts import SR, synthesize_track
+
+            self.progress("Generating English voice", 0)
+            self.log("Generating English voice-over...")
+            dub = synthesize_track(eng_segs, info.duration, o.tts_engine, o.voice, self.log,
+                                   lambda f: self.progress("Generating English voice", f), self.cancel)
+            self._check()
+            orig_audio = ff.decode_audio(src, SR, 2)
+            n = max(len(dub), len(orig_audio))
+            mix = np.zeros((n, 2), np.float32)
+            mix[: len(orig_audio)] += orig_audio * o.original_volume
+            mix[: len(dub)] += dub[:, None] * 0.95
+            peak = float(np.abs(mix).max() or 1.0)
+            if peak > 0.99:
+                mix /= peak / 0.99
+            audio_path = work / "english_audio.wav"
+            ff.write_wav(audio_path, mix, SR)
+        elif o.dub_audio and lang == "en":
+            self.log("Audio is already English - keeping original audio")
+
+        # 4. what to erase
+        wm_mask, cap_track = None, None
+        if o.remove_watermark:
+            from .masks import detect_watermark
+
+            self.progress("Finding watermark", 0)
+            self.log("Locating watermark...")
+            wm_mask = detect_watermark(src, info, regions=o.watermark_regions or None, log=self.log)
+            if not wm_mask.any():
+                self.log("No static watermark found")
+                wm_mask = None
+        self._check()
+        if o.remove_captions:
+            from .masks import detect_captions
+
+            self.progress("Finding burned-in captions", 0)
+            self.log("Scanning for burned-in captions (OCR)...")
+            cap_track = detect_captions(src, info, band=(o.caption_band_top, 1.0), log=self.log,
+                                        progress=lambda f: self.progress("Finding burned-in captions", f),
+                                        cancel_event=self.cancel)
+        self._check()
+
+        # 5. frame-by-frame: erase + draw English captions
+        renderer = None
+        if o.burn_subs and eng_segs:
+            from .render import CaptionRenderer
+
+            renderer = CaptionRenderer(eng_segs, info.width, info.height)
+        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer:
+            video_only = work / "video_clean.mp4"
+            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only)
+        else:
+            video_only = src
+
+        # 6. mux
+        self.progress("Saving", 0)
+        final = out_dir / f"{src.stem} [EN].mp4"
+        args = ["-i", str(video_only)]
+        args += ["-i", str(audio_path)] if audio_path else ["-i", str(src)]
+        maps = ["-map", "0:v:0"]
+        if audio_path or info.has_audio:
+            maps += ["-map", "1:a:0"]
+        srt = out_dir / f"{src.stem}.en.srt"
+        if o.soft_subs and eng_segs:
+            args += ["-i", str(srt)]
+            maps += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
+        codec_a = ["-c:a", "aac", "-b:a", "192k"] if audio_path else ["-c:a", "copy"]
+        ff.run(args + maps + ["-c:v", "copy", *codec_a, "-movflags", "+faststart", str(final)])
+        self.progress("Done", 1)
+        self.log(f"Finished: {final}")
+        return final
+
+    # --------------------------------------------------------- frame loop
+    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst):
+        from .inpaint import Inpainter, TemporalCache
+
+        o = self.o
+        inp = Inpainter(o.inpaint_engine, self.log) if (wm_mask is not None or cap_track) else None
+        cache = TemporalCache()
+        enc = ff.popen(
+            ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{info.width}x{info.height}",
+             "-r", f"{info.fps:.6f}", "-i", "pipe:0",
+             "-c:v", "libx264", "-crf", str(o.crf), "-preset", "medium",
+             "-pix_fmt", "yuv420p", "-an", str(dst)],
+            stdin=subprocess.PIPE,
+        )
+        self.log("Rendering clean video (sharp AI fill, no blur)...")
+        total = max(1, info.frames)
+        t0 = time.time()
+        try:
+            for idx, frame in enumerate(ff.iter_frames(src, info)):
+                self._check()
+                t = idx / info.fps
+                mask = wm_mask
+                if cap_track is not None:
+                    cm = cap_track.mask_at(t)
+                    if cm is not None:
+                        mask = cm if mask is None else (mask | cm)
+                out = inp.inpaint(frame, mask, cache) if (inp and mask is not None) else frame.copy()
+                if renderer:
+                    out = renderer.draw(out, t)
+                enc.stdin.write(out.tobytes())
+                if idx % 10 == 0:
+                    f = (idx + 1) / total
+                    eta = (time.time() - t0) / f * (1 - f) if f > 0 else 0
+                    self.progress(f"Rendering video (ETA {int(eta // 60)}m{int(eta % 60):02d}s)", f)
+        finally:
+            enc.stdin.close()
+            err = enc.stderr.read().decode("utf-8", "replace")
+            enc.wait()
+        if enc.returncode != 0 and not self.cancel.is_set():
+            raise RuntimeError("Video encoding failed:\n" + err[-1500:])

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Downloaded models and tools (fetched automatically on first run)
+models/
+bin/
+
+# Videos and results
+output/
+*.mp4
+*.mkv
+*.flv
+*.webm
+*.srt
+*.wav
+
+# Secrets
+cookies.txt
+*.cookies

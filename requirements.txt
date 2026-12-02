@@ -1,0 +1,13 @@
+PySide6-Essentials
+yt-dlp
+imageio-ffmpeg
+numpy
+pillow
+opencv-python-headless
+onnxruntime
+huggingface_hub
+rapidocr-onnxruntime
+faster-whisper
+deep-translator
+edge-tts
+pyttsx3
