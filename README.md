@@ -17,6 +17,9 @@ Double-click `run.bat` (the first run installs the components, a few minutes).
    on the preview: **auto-detect** (sparkle), or **draw a box** around the logo.
    The **eye** tool (or the *Cleaned* / *Split* view) shows the cleaned frame side by side.
 3. Drag the blue dashed line so the original captions sit below it.
+   To **remove parts** of the video, move the slider to where a part starts, click **Mark start**,
+   move to where it ends and click **Cut to here**. Removed parts show in red on the timeline
+   (click one, or **Undo cut**, to put it back). Captions and the English voice follow the shorter video.
 4. Pick options on the right (fill engine, captions, voice — the ▶ button plays a voice sample),
    check the time estimate, and click **Translate video**.
 5. The processing screen shows a live before/after, each step, and the time left.

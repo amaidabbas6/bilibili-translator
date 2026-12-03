@@ -13,11 +13,41 @@ from . import ffmpeg_utils as ff
 from .downloader import Cancelled, download
 
 
+def keep_ranges(duration: float, cuts) -> list[tuple[float, float]]:
+    """The parts of the video left after removing ``cuts`` [(start, end)] in seconds."""
+    merged = []
+    for a, b in sorted((max(0.0, min(a, b)), min(duration, max(a, b))) for a, b in cuts):
+        if b - a < 0.05:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    keep, t = [], 0.0
+    for a, b in merged:
+        if a - t >= 0.05:
+            keep.append((t, a))
+        t = b
+    if duration - t >= 0.05:
+        keep.append((t, duration))
+    return keep
+
+
+def to_source_time(t: float, keep) -> float:
+    """Map a time in the cut video back to the original video's timeline."""
+    for a, b in keep:
+        if t <= b - a:
+            return a + t
+        t -= b - a
+    return keep[-1][1] if keep else t
+
+
 @dataclass
 class Options:
     url: str = ""
     local_file: str = ""
     out_dir: str = ""
+    cuts: list = field(default_factory=list)  # [(start, end)] seconds removed from the video
     cookies_file: str = ""
     cookies_browser: str = ""
     # watermark
@@ -62,6 +92,7 @@ class Pipeline:
         self.eng_segs = []
         self.cap_track = None
         self.source = None
+        self.keep = None  # kept (start, end) ranges of the original when parts were cut
 
     def _check(self):
         while self.pause is not None and self.pause.is_set() and not self.cancel.is_set():
@@ -89,6 +120,16 @@ class Pipeline:
         self.log(f"Video: {info.width}x{info.height} @ {info.fps:.2f} fps, {info.duration:.1f}s")
         work = out_dir / "work" / src.stem[:60]
         work.mkdir(parents=True, exist_ok=True)
+        name = src.stem
+
+        # 1b. remove the parts the user cut out; everything after works on the shorter video
+        if o.cuts:
+            keep = keep_ranges(info.duration, o.cuts)
+            if not keep:
+                raise RuntimeError("All of the video is marked to be removed.")
+            if keep != [(0.0, info.duration)]:
+                src, info = self._cut(src, info, keep, work)
+                self.keep = keep
 
         # 2. speech -> English text
         eng_segs, lang = [], None
@@ -104,8 +145,8 @@ class Pipeline:
                 lambda f: self.progress("Recognising speech", f), self.cancel, info.duration)
             self._check()
             self.lang, self.eng_segs = lang, eng_segs
-            write_srt(orig, out_dir / f"{src.stem}.{lang}.srt")
-            write_srt(eng_segs, out_dir / f"{src.stem}.en.srt")
+            write_srt(orig, out_dir / f"{name}.{lang}.srt")
+            write_srt(eng_segs, out_dir / f"{name}.en.srt")
             self.log(f"Wrote {len(eng_segs)} English captions")
 
         # 3. English audio
@@ -202,21 +243,43 @@ class Pipeline:
 
         # 6. mux
         self.progress("Saving", 0)
-        final = out_dir / f"{src.stem} [EN{' Short' if o.short_format else ''}].mp4"
+        final = out_dir / f"{name} [EN{' Short' if o.short_format else ''}].mp4"
         args = ["-i", str(video_only)]
         args += ["-i", str(audio_path)] if audio_path else ["-i", str(src)]
         maps = ["-map", "0:v:0"]
         if audio_path or info.has_audio:
             maps += ["-map", "1:a:0"]
-        srt = out_dir / f"{src.stem}.en.srt"
+        srt = out_dir / f"{name}.en.srt"
         if o.soft_subs and eng_segs:
             args += ["-i", str(srt)]
             maps += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
-        codec_a = ["-c:a", "aac", "-b:a", "192k"] if audio_path else ["-c:a", "copy"]
+        codec_a = ["-c:a", "aac", "-b:a", "192k"] if (audio_path or self.keep) else ["-c:a", "copy"]
         ff.run(args + maps + ["-c:v", "copy", *codec_a, "-movflags", "+faststart", str(final)])
         self.progress("Done", 1)
         self.log(f"Finished: {final}")
         return final
+
+    # ----------------------------------------------------------- cutting
+    def _cut(self, src, info, keep, work):
+        removed = info.duration - sum(b - a for a, b in keep)
+        self.log(f"Cutting out the removed parts ({removed:.1f}s in total)...")
+        self.progress("Cutting video", 0)
+        # start included, end excluded: otherwise each kept part gains one frame and the picture drifts
+        expr = "+".join(f"gte(t,{a:.3f})*lt(t,{b:.3f})" for a, b in keep)
+        dst = work / "cut.mp4"
+        args = ["-i", str(src), "-vf", f"select='{expr}',setpts=N/FRAME_RATE/TB",
+                "-c:v", "libx264", "-crf", "12", "-preset", "fast", "-pix_fmt", "yuv420p"]
+        if info.has_audio:
+            args += ["-af", f"aselect='{expr}',asetpts=N/SR/TB", "-c:a", "pcm_s16le"]
+            dst = work / "cut.mkv"  # lossless audio until the final mix
+        else:
+            args += ["-an"]
+        ff.run(args + [str(dst)])
+        self._check()
+        new = ff.probe(dst)
+        self.log(f"Video after cutting: {new.duration:.1f}s (was {info.duration:.1f}s)")
+        self.progress("Cutting video", 1)
+        return dst, new
 
     # --------------------------------------------------------- frame loop
     def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst, logo=None, canvas=None):

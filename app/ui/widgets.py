@@ -491,15 +491,25 @@ class Preview(QWidget):
 
 # ---------------------------------------------------------------- timeline
 class Tracks(QWidget):
-    """Speech and caption lanes under the preview."""
+    """Speech, caption and edit lanes under the preview.
+
+    The "Removed" lane shows the parts cut out of the video in red; clicking one
+    puts that part back (``cut_clicked`` with its index).
+    """
+
+    cut_clicked = Signal(int)
+    LANE_X = 86
 
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(58)
+        self.setFixedHeight(88)
         self.duration = 0.0
         self.speech: list[tuple[float, float]] = []
         self.captions: list[tuple[float, float]] = []
+        self.cuts: list[tuple[float, float]] = []
+        self.mark: float | None = None  # start of a cut being marked
         self.pos = 0.0
+        self.setMouseTracking(True)
 
     def set_data(self, duration, speech=None, captions=None):
         self.duration = duration
@@ -509,13 +519,40 @@ class Tracks(QWidget):
             self.captions = captions
         self.update()
 
+    def set_cuts(self, cuts, mark=None):
+        self.cuts, self.mark = list(cuts), mark
+        self.update()
+
+    def _x(self, t):
+        return self.LANE_X + (self.width() - self.LANE_X) * t / self.duration
+
+    def _cut_at(self, pos):
+        if self.duration <= 0 or not 60 <= pos.y() <= 84:
+            return None
+        for i, (a, b) in enumerate(self.cuts):
+            if self._x(a) - 3 <= pos.x() <= self._x(b) + 3:
+                return i
+        return None
+
+    def mouseMoveEvent(self, e):
+        i = self._cut_at(e.position())
+        self.setCursor(Qt.PointingHandCursor if i is not None else Qt.ArrowCursor)
+        self.setToolTip("Click to put this part back" if i is not None else "")
+
+    def mousePressEvent(self, e):
+        i = self._cut_at(e.position())
+        if i is not None and e.button() == Qt.LeftButton:
+            self.cut_clicked.emit(i)
+
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setFont(T.font(9))
+        red = QColor(T.RED)
         lanes = [("Speech", self.speech, QColor("#2C3757"), QColor(T.ACCENT)),
-                 ("Captions", self.captions, QColor("#3A2E1A"), QColor(T.AMBER))]
-        x0 = 86
+                 ("Captions", self.captions, QColor("#3A2E1A"), QColor(T.AMBER)),
+                 ("Removed", self.cuts, QColor(255, 138, 148, 150), red)]
+        x0 = self.LANE_X
         for i, (name, segs, col, hi) in enumerate(lanes):
             y = i * 30
             p.setPen(QColor(T.MUTED))
@@ -524,14 +561,28 @@ class Tracks(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(T.INSET))
             p.drawRoundedRect(lane, 6, 6)
+            if name == "Removed" and self.mark is not None and self.duration > 0:
+                xm = self._x(self.mark)
+                xp = self._x(self.pos)
+                p.setBrush(QColor(255, 138, 148, 60))
+                p.drawRect(QRectF(min(xm, xp), y + 3, abs(xp - xm), 18))
+                p.setPen(QPen(red, 2))
+                p.drawLine(QPointF(xm, y), QPointF(xm, y + 24))
+                p.setPen(Qt.NoPen)
             if not segs or self.duration <= 0:
+                if name == "Removed" and self.mark is not None:
+                    continue
                 p.setPen(QColor("#5C6578"))
                 p.drawText(lane.adjusted(10, 0, 0, 0), Qt.AlignVCenter,
-                           "appears after processing" if name == "Speech" else "appears after scanning")
+                           {"Speech": "appears after processing", "Captions": "appears after scanning",
+                            "Removed": "nothing cut · use Mark start / Cut to here"}[name])
                 continue
             for a, b in segs:
-                xa = lane.x() + lane.width() * a / self.duration
-                xb = lane.x() + lane.width() * b / self.duration
+                xa, xb = self._x(a), self._x(b)
                 active = a <= self.pos <= b
                 p.setBrush(hi if active else col)
                 p.drawRoundedRect(QRectF(xa, y + 3, max(2.0, xb - xa), 18), 4, 4)
+        if self.duration > 0:  # playhead
+            xp = self._x(self.pos)
+            p.setPen(QPen(QColor(255, 255, 255, 140), 1))
+            p.drawLine(QPointF(xp, 0), QPointF(xp, self.height()))

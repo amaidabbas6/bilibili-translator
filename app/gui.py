@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHB
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .config import DEFAULT_OUTPUT_DIR, ROOT
-from .pipeline import Options, Pipeline
+from .pipeline import Options, Pipeline, keep_ranges
 from .ui import theme as T
 from .ui.widgets import (Preview, Segmented, StageChip, StepRow, Toggle, Tracks, card, card_header,
                          inset_row, label, setting_row, tool_button)
@@ -186,12 +186,28 @@ class SetupPage(QWidget):
         self.time_label = label("00:00 / 00:00", "muted")
         self.time_label.setStyleSheet(f"color: {T.TEXT_2};")
         self.seek = QSlider(Qt.Horizontal)
-        self.seek.setRange(0, 1000)
-        self.seek.setValue(300)
+        self.seek.setRange(0, 10000)
+        self.seek.setValue(3000)
         self.seek.setAccessibleName("Preview position")
         srow.addWidget(self.time_label)
         srow.addWidget(self.seek, 1)
         tl.addLayout(srow)
+        erow = QHBoxLayout()
+        erow.setSpacing(8)
+        self.btn_mark = QPushButton("Mark start")
+        self.btn_mark.setToolTip("Remove a part: move the slider to where it starts, click Mark start,\n"
+                                 "move to where it ends, then click Cut to here.")
+        self.btn_cut = QPushButton("Cut to here")
+        self.btn_cut.setToolTip("Remove everything between the start mark and this point")
+        self.btn_undo_cut = QPushButton("Undo cut")
+        self.btn_undo_cut.setToolTip("Put the most recently removed part back\n(or click a red part on the timeline)")
+        for b in (self.btn_mark, self.btn_cut, self.btn_undo_cut):
+            b.setObjectName("ghost")
+            b.setEnabled(False)
+            erow.addWidget(b)
+        self.cut_info = label("Mark a part of the video to remove it", "muted")
+        erow.addWidget(self.cut_info, 1)
+        tl.addLayout(erow)
         self.tracks = Tracks()
         tl.addWidget(self.tracks)
         pl.addLayout(tl)
@@ -498,6 +514,8 @@ class MainWindow(QMainWindow):
         self.pause_event = threading.Event()
         self.thread = None
         self.video_path = ""
+        self.cuts: list[tuple[float, float]] = []  # parts of the video to remove, in the order they were added
+        self.cut_mark = None
         self.info = None
         self.out_dir = str(DEFAULT_OUTPUT_DIR)
         self.cookies_file = ""
@@ -713,6 +731,10 @@ class MainWindow(QMainWindow):
         s.dub_on.toggled.connect(lambda on: (s.voice.setEnabled(on), s.btn_sample.setEnabled(on), s.music.setEnabled(on)))
         for seg in (s.engine, s.accuracy, s.translator):
             seg.changed.connect(lambda _: self._update_estimate())
+        s.btn_mark.clicked.connect(self.on_mark_start)
+        s.btn_cut.clicked.connect(self.on_cut)
+        s.btn_undo_cut.clicked.connect(lambda: self.cuts and self._remove_cut(len(self.cuts) - 1))
+        s.tracks.cut_clicked.connect(self._remove_cut)
         s.btn_logo.clicked.connect(self.on_pick_logo)
         s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
         s.short_on.setChecked(str(self.settings.value("short/enabled", False)).lower() in ("true", "1"))
@@ -747,8 +769,11 @@ class MainWindow(QMainWindow):
 
     def _update_time(self):
         if self.info:
-            t = self.info.duration * self.setup.seek.value() / 1000
+            t = self._seek_time()
             self.setup.time_label.setText(f"{fmt_time(t)} / {fmt_time(self.info.duration)}")
+            inside = any(a <= t <= b for a, b in self.cuts)
+            self.setup.time_label.setStyleSheet(f"color: {T.RED if inside else T.TEXT_2};")
+            self.setup.time_label.setToolTip("This part will be removed" if inside else "")
             self.setup.tracks.pos = t
             self.setup.tracks.update()
 
@@ -815,6 +840,7 @@ class MainWindow(QMainWindow):
         engine, voice = s.voice.currentData()
         return Options(
             url=s.url.text().strip(), local_file=self.video_path, out_dir=self.out_dir,
+            cuts=list(self.cuts) if self.video_path else [],
             cookies_file=self.cookies_file, cookies_browser=self.cookies_browser,
             remove_watermark=s.wm_on.isChecked(), watermark_regions=list(s.preview.regions),
             inpaint_engine=s.engine.value(), remove_captions=s.rmcap_on.isChecked(),
@@ -834,7 +860,9 @@ class MainWindow(QMainWindow):
         info = self.info
         if not info:
             return {}
-        dur = max(1.0, info.duration)
+        kept = sum(b - a for a, b in keep_ranges(info.duration, o.cuts)) if o.cuts else info.duration
+        frames = info.frames * kept / max(0.1, info.duration)
+        dur = max(1.0, kept)
         px = info.width * info.height / (854 * 480)
         lines = dur / 4
         est = {"download": 0 if o.local_file else dur * 0.15}
@@ -846,7 +874,9 @@ class MainWindow(QMainWindow):
         per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
         rendering = areas > 0 or o.burn_subs or bool(o.logo_path) or o.short_format
         enc_px = (1080 * 1920 / (854 * 480)) if o.short_format else px
-        est["clean"] = (info.frames * (0.03 * enc_px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
+        est["clean"] = (frames * (0.03 * enc_px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
+        if o.cuts:
+            est["clean"] += info.duration * 0.3 * info.width * info.height / (1280 * 720)  # cutting re-encodes once
         est["export"] = 2 + dur * 0.01
         return est
 
@@ -876,6 +906,8 @@ class MainWindow(QMainWindow):
         s.preview.regions.clear()
         s.preview.auto_boxes.clear()
         s.tracks.set_data(i.duration, [], [])
+        self.cuts, self.cut_mark = [], None
+        self._cuts_changed()
         s.chips["download"].set_state("done")
         s.chips["download"].text.setText("Downloaded" if "downloads" in str(path) else "Video loaded")
         self._load_preview()
@@ -887,8 +919,55 @@ class MainWindow(QMainWindow):
             return
         from .ffmpeg_utils import read_frame
 
-        t = self.info.duration * self.setup.seek.value() / 1000
+        t = self._seek_time()
         self.setup.preview.set_frame(read_frame(self.video_path, t))
+
+    # ------------------------------------------------------------- cuts
+    def _seek_time(self):
+        return self.info.duration * self.setup.seek.value() / 10000 if self.info else 0.0
+
+    def on_mark_start(self):
+        if self.info:
+            self.cut_mark = self._seek_time()
+            self._cuts_changed()
+
+    def on_cut(self):
+        if not self.info or self.cut_mark is None:
+            return
+        a, b = sorted((self.cut_mark, self._seek_time()))
+        self.cut_mark = None
+        if b - a >= 0.1:
+            self.cuts.append((a, b))
+        self._cuts_changed()
+
+    def _remove_cut(self, i):
+        if 0 <= i < len(self.cuts):
+            self.cuts.pop(i)
+            self._cuts_changed()
+
+    def _cuts_changed(self):
+        from .pipeline import keep_ranges
+
+        s = self.setup
+        has = self.info is not None
+        s.btn_mark.setEnabled(has)
+        s.btn_cut.setEnabled(has and self.cut_mark is not None)
+        s.btn_undo_cut.setEnabled(bool(self.cuts))
+        s.btn_mark.setText("Move start here" if self.cut_mark is not None else "Mark start")
+        if has:
+            keep = keep_ranges(self.info.duration, self.cuts)
+            s.tracks.set_cuts(self.cuts, self.cut_mark)
+            left = sum(b - a for a, b in keep)
+        if self.cut_mark is not None:
+            s.cut_info.setText(f"Start marked at {fmt_time(self.cut_mark)} · move to the end of the part, then Cut to here")
+        elif self.cuts:
+            gone = self.info.duration - left
+            s.cut_info.setText(f"{len(self.cuts)} part{'s' if len(self.cuts) != 1 else ''} removed "
+                               f"({fmt_time(gone)}) · new length {fmt_time(left)}")
+        else:
+            s.cut_info.setText("Mark a part of the video to remove it")
+        self._update_time()
+        self._update_estimate()
 
     # ------------------------------------------------------------ actions
     def on_open(self):
@@ -1206,7 +1285,11 @@ class MainWindow(QMainWindow):
         p.set_finished(True)
         self._set_status("Finished", T.GREEN)
         if self._pipe.eng_segs and self.info:
-            self.setup.tracks.set_data(self.info.duration, [(s.start, s.end) for s in self._pipe.eng_segs])
+            from .pipeline import to_source_time
+
+            keep = self._pipe.keep
+            m = (lambda t: to_source_time(t, keep)) if keep else (lambda t: t)
+            self.setup.tracks.set_data(self.info.duration, [(m(s.start), m(s.end)) for s in self._pipe.eng_segs])
         QApplication.alert(self)
 
     def _on_fail(self, msg):
