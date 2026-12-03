@@ -33,6 +33,28 @@ def keep_ranges(duration: float, cuts) -> list[tuple[float, float]]:
     return keep
 
 
+SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+
+
+def atempo(speed: float) -> str:
+    """Audio speed change that keeps the voice's pitch (ffmpeg's atempo works in 0.5-2.0 steps)."""
+    parts = []
+    while speed > 2.0:
+        parts.append("atempo=2.0")
+        speed /= 2.0
+    while speed < 0.5:
+        parts.append("atempo=0.5")
+        speed /= 0.5
+    parts.append(f"atempo={speed:.6g}")
+    return ",".join(parts)
+
+
+def _retimed(segs, speed: float):
+    from types import SimpleNamespace
+
+    return [SimpleNamespace(start=x.start / speed, end=x.end / speed, text=x.text) for x in segs]
+
+
 def to_source_time(t: float, keep) -> float:
     """Map a time in the cut video back to the original video's timeline."""
     for a, b in keep:
@@ -48,6 +70,7 @@ class Options:
     local_file: str = ""
     out_dir: str = ""
     cuts: list = field(default_factory=list)  # [(start, end)] seconds removed from the video
+    speed: float = 1.0  # playback speed of the result, 0.5-2.0 (like YouTube's speed setting)
     cookies_file: str = ""
     cookies_browser: str = ""
     # watermark
@@ -145,8 +168,9 @@ class Pipeline:
                 lambda f: self.progress("Recognising speech", f), self.cancel, info.duration)
             self._check()
             self.lang, self.eng_segs = lang, eng_segs
-            write_srt(orig, out_dir / f"{name}.{lang}.srt")
-            write_srt(eng_segs, out_dir / f"{name}.en.srt")
+            sp = o.speed if o.speed > 0 else 1.0
+            write_srt(_retimed(orig, sp), out_dir / f"{name}.{lang}.srt")  # timed for the result's speed
+            write_srt(_retimed(eng_segs, sp), out_dir / f"{name}.en.srt")
             self.log(f"Wrote {len(eng_segs)} English captions")
 
         # 3. English audio
@@ -235,7 +259,7 @@ class Pipeline:
             logo = LogoOverlay(o.logo_path, out_w, out_h, o.logo_corner, o.logo_size,
                                o.logo_opacity, o.logo_edge)
             self.log(f"Adding logo: {Path(o.logo_path).name} ({o.logo_corner})")
-        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo or canvas:
+        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo or canvas or self._speed() != 1.0:
             video_only = work / "video_clean.mp4"
             self._process_frames(src, info, wm_mask, cap_track, renderer, video_only, logo, canvas)
         else:
@@ -253,11 +277,19 @@ class Pipeline:
         if o.soft_subs and eng_segs:
             args += ["-i", str(srt)]
             maps += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
-        codec_a = ["-c:a", "aac", "-b:a", "192k"] if (audio_path or self.keep) else ["-c:a", "copy"]
+        speed = self._speed()
+        codec_a = ["-c:a", "aac", "-b:a", "192k"] if (audio_path or self.keep or speed != 1.0) else ["-c:a", "copy"]
+        if speed != 1.0 and (audio_path or info.has_audio):
+            codec_a = ["-af", atempo(speed)] + codec_a  # faster/slower, same pitch
+            self.log(f"Playback speed: {speed:g}x")
         ff.run(args + maps + ["-c:v", "copy", *codec_a, "-movflags", "+faststart", str(final)])
         self.progress("Done", 1)
         self.log(f"Finished: {final}")
         return final
+
+    def _speed(self) -> float:
+        sp = float(self.o.speed or 1.0)
+        return 1.0 if abs(sp - 1.0) < 1e-3 else min(4.0, max(0.25, sp))
 
     # ----------------------------------------------------------- cutting
     def _cut(self, src, info, keep, work):
@@ -297,10 +329,14 @@ class Pipeline:
         )
         self.log("Rendering clean video (sharp AI fill, no blur)...")
         total = max(1, info.frames)
+        speed = self._speed()
+        k = 0  # output frame number; output frame k shows source frame floor(k * speed)
         t0 = time.time()
         try:
             for idx, frame in enumerate(ff.iter_frames(src, info)):
                 self._check()
+                if int(k * speed + 1e-6) > idx:
+                    continue  # faster than 1x: this frame is dropped, so don't spend time on it
                 t = idx / info.fps
                 mask = wm_mask
                 if cap_track is not None:
@@ -314,7 +350,10 @@ class Pipeline:
                     out = renderer.draw(out, t)
                 if logo:
                     out = logo.draw(out)
-                enc.stdin.write(out.tobytes())
+                data = out.tobytes()
+                while int(k * speed + 1e-6) == idx:  # slower than 1x: frames are shown more than once
+                    enc.stdin.write(data)
+                    k += 1
                 if self.preview and (idx % 12 == 0 or idx == total - 1):
                     before = canvas.compose(frame) if canvas else frame.copy()
                     self.preview(before, out.copy(), idx, total)

@@ -332,6 +332,17 @@ class SetupPage(QWidget):
                                  "the space above and below, and the English captions go under the picture.")
         l5.addLayout(h)
         sl.addWidget(c5)
+
+        c6, l6 = card()
+        h, self.speed_sub = card_header("play", T.GREEN, "Playback speed", "Normal speed")
+        l6.addLayout(h)
+        self.speed = Segmented([("0.5×", 0.5), ("0.75×", 0.75), ("1×", 1.0), ("1.25×", 1.25),
+                                ("1.5×", 1.5), ("2×", 2.0)], current=1.0, compact=True)
+        self.speed.setToolTip("Makes the finished video faster or slower, like YouTube's speed setting.\n"
+                              "Voices keep their normal pitch; captions are re-timed to match.")
+        self.speed.setAccessibleName("Playback speed")
+        l6.addWidget(self.speed)
+        sl.addWidget(c6)
         sl.addStretch(1)
 
         scroll = QScrollArea()
@@ -735,6 +746,7 @@ class MainWindow(QMainWindow):
         s.btn_cut.clicked.connect(self.on_cut)
         s.btn_undo_cut.clicked.connect(lambda: self.cuts and self._remove_cut(len(self.cuts) - 1))
         s.tracks.cut_clicked.connect(self._remove_cut)
+        s.speed.changed.connect(lambda _: self._cuts_changed())
         s.btn_logo.clicked.connect(self.on_pick_logo)
         s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
         s.short_on.setChecked(str(self.settings.value("short/enabled", False)).lower() in ("true", "1"))
@@ -852,7 +864,7 @@ class MainWindow(QMainWindow):
             logo_path=self.logo_path if (s.logo_on.isChecked() and self.logo_path) else None,
             logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
             logo_opacity=s.logo_opacity.value() / 100, logo_edge=s.logo_edge.isChecked(),
-            short_format=s.short_on.isChecked(),
+            short_format=s.short_on.isChecked(), speed=s.speed.value(),
         )
 
     def _estimate(self, o: Options) -> dict:
@@ -872,7 +884,8 @@ class MainWindow(QMainWindow):
         est["voice"] = (lines * 1.2 + (dur * 3.0 if o.original_volume > 0 else 0)) if o.dub_audio else 0
         areas = (1 if o.remove_watermark else 0) + (0.7 if o.remove_captions else 0)
         per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
-        rendering = areas > 0 or o.burn_subs or bool(o.logo_path) or o.short_format
+        rendering = areas > 0 or o.burn_subs or bool(o.logo_path) or o.short_format or o.speed != 1.0
+        frames /= max(1.0, o.speed)  # frames dropped when speeding up are skipped
         enc_px = (1080 * 1920 / (854 * 480)) if o.short_format else px
         est["clean"] = (frames * (0.03 * enc_px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
         if o.cuts:
@@ -907,6 +920,7 @@ class MainWindow(QMainWindow):
         s.preview.auto_boxes.clear()
         s.tracks.set_data(i.duration, [], [])
         self.cuts, self.cut_mark = [], None
+        s.speed.set_value(1.0)
         self._cuts_changed()
         s.chips["download"].set_state("done")
         s.chips["download"].text.setText("Downloaded" if "downloads" in str(path) else "Video loaded")
@@ -963,9 +977,16 @@ class MainWindow(QMainWindow):
         elif self.cuts:
             gone = self.info.duration - left
             s.cut_info.setText(f"{len(self.cuts)} part{'s' if len(self.cuts) != 1 else ''} removed "
-                               f"({fmt_time(gone)}) · new length {fmt_time(left)}")
+                               f"({fmt_time(gone)}) · new length {fmt_time(left / s.speed.value())}")
         else:
             s.cut_info.setText("Mark a part of the video to remove it")
+        sp = s.speed.value()
+        if sp == 1.0:
+            s.speed_sub.setText("Normal speed")
+        elif has:
+            s.speed_sub.setText(f"{'Faster' if sp > 1 else 'Slower'} · result is {fmt_time(left / sp)} long")
+        else:
+            s.speed_sub.setText("Faster" if sp > 1 else "Slower")
         self._update_time()
         self._update_estimate()
 
