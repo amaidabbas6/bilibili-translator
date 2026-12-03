@@ -11,14 +11,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
-from .config import DEFAULT_OUTPUT_DIR
+from .config import DEFAULT_OUTPUT_DIR, ROOT
 from .pipeline import Options, Pipeline
 from .ui import theme as T
 from .ui.widgets import (Preview, Segmented, StageChip, StepRow, Toggle, Tracks, card, card_header,
@@ -265,6 +265,46 @@ class SetupPage(QWidget):
         self.accuracy.setToolTip("Speech recognition model: Fast = Whisper base, Balanced = small, Best = medium")
         l3.addWidget(inset_row("Speech accuracy", self.accuracy))
         sl.addWidget(c3)
+
+        c4, l4 = card()
+        self.logo_on = Toggle(False, "Add my logo")
+        h, self.logo_sub = card_header("image", T.ACCENT, "Channel logo", "Drawn sharp on every frame", self.logo_on)
+        l4.addLayout(h)
+        lrow = QHBoxLayout()
+        lrow.setSpacing(10)
+        self.logo_thumb = QLabel()
+        self.logo_thumb.setFixedSize(44, 44)
+        self.logo_thumb.setAlignment(Qt.AlignCenter)
+        self.logo_thumb.setStyleSheet(f"background: {T.RAISED}; border-radius: 10px;")
+        self.logo_name = label("No logo chosen", "muted")
+        self.btn_logo = QPushButton("Choose…")
+        self.btn_logo.setObjectName("ghost")
+        self.btn_logo.setAccessibleName("Choose logo image")
+        lrow.addWidget(self.logo_thumb)
+        lrow.addWidget(self.logo_name, 1)
+        lrow.addWidget(self.btn_logo)
+        l4.addLayout(lrow)
+        self.logo_corner = QComboBox()
+        for text, v in (("Top right", "top-right"), ("Top left", "top-left"),
+                        ("Bottom right", "bottom-right"), ("Bottom left", "bottom-left")):
+            self.logo_corner.addItem(text, v)
+        self.logo_corner.setAccessibleName("Logo corner")
+        self.logo_corner.setFixedWidth(160)
+        l4.addWidget(inset_row("Corner", self.logo_corner))
+        self.logo_size = Segmented([("Small", "small"), ("Medium", "medium"), ("Large", "large")], current="medium", compact=True)
+        self.logo_size.setFixedWidth(220)
+        l4.addWidget(inset_row("Size", self.logo_size))
+        orow = QHBoxLayout()
+        orow.addWidget(label("Opacity", "muted"), 1)
+        self.logo_op_val = label("90%")
+        orow.addWidget(self.logo_op_val)
+        l4.addLayout(orow)
+        self.logo_opacity = QSlider(Qt.Horizontal)
+        self.logo_opacity.setRange(30, 100)
+        self.logo_opacity.setValue(90)
+        self.logo_opacity.setAccessibleName("Logo opacity")
+        l4.addWidget(self.logo_opacity)
+        sl.addWidget(c4)
         sl.addStretch(1)
 
         scroll = QScrollArea()
@@ -452,6 +492,8 @@ class MainWindow(QMainWindow):
         self.cookies_file = ""
         self.cookies_browser = ""
         self.result_path = None
+        self.logo_path = ""
+        self.settings = QSettings("BilibiliTranslator", "BilibiliTranslator")
 
         root = QWidget()
         root.setObjectName("root")
@@ -469,6 +511,7 @@ class MainWindow(QMainWindow):
 
         self._login_menu()
         self._wire()
+        self._init_logo()
         self._update_estimate()
 
     # ---------------------------------------------------------- header
@@ -564,6 +607,67 @@ class MainWindow(QMainWindow):
         if p:
             self._set_login("", p)
 
+    # -------------------------------------------------------------- logo
+    def _init_logo(self):
+        st, s = self.settings, self.setup
+        path = st.value("logo/path", "", str)
+        enabled = st.value("logo/enabled", None)
+        if not path or not Path(path).exists():
+            found = sorted((ROOT / "branding").glob("logo.*")) if (ROOT / "branding").is_dir() else []
+            path = str(found[0]) if found else ""
+            if enabled is None:
+                enabled = bool(path)
+        i = s.logo_corner.findData(st.value("logo/corner", "top-right", str))
+        s.logo_corner.setCurrentIndex(max(0, i))
+        s.logo_size.set_value(st.value("logo/size", "medium", str))
+        s.logo_opacity.setValue(int(st.value("logo/opacity", 90)))
+        self._logo_img = None
+        if path:
+            self._set_logo_file(path)
+        s.logo_on.setChecked(str(enabled).lower() in ("true", "1") and bool(self.logo_path))
+        self._logo_changed()
+
+    def _set_logo_file(self, path):
+        from .render import load_logo
+
+        try:
+            im = load_logo(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Logo", f"Could not open this image:\n{e}")
+            return False
+        data = im.tobytes("raw", "RGBA")
+        self._logo_img = QImage(data, im.width, im.height, im.width * 4, QImage.Format_RGBA8888).copy()
+        self.logo_path = path
+        s = self.setup
+        s.logo_thumb.setPixmap(QPixmap.fromImage(self._logo_img).scaled(
+            36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        name = Path(path).name
+        s.logo_name.setText(name if len(name) < 26 else name[:23] + "…")
+        s.logo_name.setToolTip(path)
+        return True
+
+    def on_pick_logo(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Choose your logo", self.logo_path or str(ROOT),
+                                           "Images (*.png *.webp *.jpg *.jpeg *.bmp *.gif)")
+        if p and self._set_logo_file(p):
+            self.setup.logo_on.setChecked(True)
+            self._logo_changed()
+
+    def _logo_changed(self):
+        s = self.setup
+        on = s.logo_on.isChecked() and self._logo_img is not None
+        for w in (s.logo_corner, s.logo_size, s.logo_opacity):
+            w.setEnabled(s.logo_on.isChecked())
+        s.logo_sub.setText("Drawn sharp on every frame" if self.logo_path else "Choose a PNG or WEBP image")
+        s.preview.set_logo((self._logo_img, s.logo_corner.currentData(), s.logo_size.value(),
+                            s.logo_opacity.value() / 100) if on else None)
+        st = self.settings
+        st.setValue("logo/path", self.logo_path)
+        st.setValue("logo/enabled", s.logo_on.isChecked())
+        st.setValue("logo/corner", s.logo_corner.currentData())
+        st.setValue("logo/size", s.logo_size.value())
+        st.setValue("logo/opacity", s.logo_opacity.value())
+
     # ------------------------------------------------------------ wiring
     def _wire(self):
         s = self.setup
@@ -590,6 +694,11 @@ class MainWindow(QMainWindow):
         s.dub_on.toggled.connect(lambda on: (s.voice.setEnabled(on), s.btn_sample.setEnabled(on), s.music.setEnabled(on)))
         for seg in (s.engine, s.accuracy, s.translator):
             seg.changed.connect(lambda _: self._update_estimate())
+        s.btn_logo.clicked.connect(self.on_pick_logo)
+        s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
+        s.logo_corner.currentIndexChanged.connect(lambda _: self._logo_changed())
+        s.logo_size.changed.connect(lambda _: self._logo_changed())
+        s.logo_opacity.valueChanged.connect(lambda v: (s.logo_op_val.setText(f"{v}%"), self._logo_changed()))
 
         p = self.proc
         p.view.changed.connect(p.preview.set_mode)
@@ -692,6 +801,9 @@ class MainWindow(QMainWindow):
             whisper_model=s.accuracy.value(), translator=s.translator.value(),
             tts_engine=engine or "edge", voice=voice or "en-US-AriaNeural",
             original_volume=s.music.value() / 100,
+            logo_path=self.logo_path if (s.logo_on.isChecked() and self.logo_path) else None,
+            logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
+            logo_opacity=s.logo_opacity.value() / 100,
         )
 
     def _estimate(self, o: Options) -> dict:
@@ -709,7 +821,7 @@ class MainWindow(QMainWindow):
         est["voice"] = (lines * 1.2 + (dur * 3.0 if o.original_volume > 0 else 0)) if o.dub_audio else 0
         areas = (1 if o.remove_watermark else 0) + (0.7 if o.remove_captions else 0)
         per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
-        rendering = areas > 0 or o.burn_subs
+        rendering = areas > 0 or o.burn_subs or bool(o.logo_path)
         est["clean"] = (info.frames * (0.03 * px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
         est["export"] = 2 + dur * 0.01
         return est

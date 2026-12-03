@@ -22,3 +22,6 @@ cookies.txt
 
 # Generated UI images
 app/ui/assets/
+
+# Your own logo (kept off GitHub)
+branding/

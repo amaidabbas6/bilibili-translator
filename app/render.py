@@ -23,6 +23,59 @@ def _font(size: int):
     return ImageFont.load_default(size)
 
 
+# ----------------------------------------------------------------------- logo
+LOGO_SIZES = {"small": 0.10, "medium": 0.14, "large": 0.20}  # logo height as a share of the frame height
+LOGO_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+
+
+def load_logo(path) -> Image.Image:
+    """Logo as RGBA, trimmed to its visible part.
+
+    A logo saved without transparency (e.g. a JPG on a plain white card) gets its
+    flat background colour made transparent, so only the mark itself is drawn.
+    """
+    img = Image.open(path).convert("RGBA")
+    a = np.asarray(img).copy()
+    if a[..., 3].min() == 255:
+        border = np.concatenate([a[0, :, :3], a[-1, :, :3], a[:, 0, :3], a[:, -1, :3]]).astype(np.int16)
+        bg = np.median(border, axis=0)
+        if np.abs(border - bg).max(axis=1).mean() < 12:  # a plain, single-colour background
+            dist = np.abs(a[..., :3].astype(np.int16) - bg).max(axis=2)
+            a[..., 3] = np.clip((dist - 12) * 12, 0, 255).astype(np.uint8)
+            img = Image.fromarray(a, "RGBA")
+    box = img.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
+    return img.crop(box) if box else img
+
+
+def logo_position(W: int, H: int, w: int, h: int, corner: str) -> tuple[int, int]:
+    m = int(round(H * 0.035))
+    x = m if corner.endswith("left") else W - w - m
+    y = m if corner.startswith("top") else H - h - m
+    return x, y
+
+
+class LogoOverlay:
+    """Draws the channel logo on every frame at full resolution."""
+
+    def __init__(self, path, width: int, height: int, corner: str = "top-right",
+                 size: str = "medium", opacity: float = 0.9):
+        img = load_logo(path)
+        th = max(8, int(round(height * LOGO_SIZES.get(size, 0.14))))
+        tw = max(8, int(round(img.width * th / img.height)))
+        img = img.resize((tw, th), Image.LANCZOS)
+        arr = np.asarray(img).astype(np.float32)
+        self.rgb = arr[..., 2::-1]
+        self.alpha = arr[..., 3:4] / 255.0 * float(np.clip(opacity, 0, 1))
+        self.x, self.y = logo_position(width, height, tw, th, corner)
+
+    def draw(self, frame: np.ndarray) -> np.ndarray:
+        h, w = self.alpha.shape[:2]
+        x, y = self.x, self.y
+        roi = frame[y:y + h, x:x + w].astype(np.float32)
+        frame[y:y + h, x:x + w] = (roi * (1 - self.alpha) + self.rgb * self.alpha).astype(np.uint8)
+        return frame
+
+
 class CaptionRenderer:
     def __init__(self, segs, width: int, height: int, size_ratio: float = 0.05, bottom_ratio: float = 0.07):
         self.segs = segs

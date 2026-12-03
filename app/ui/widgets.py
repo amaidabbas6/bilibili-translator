@@ -311,6 +311,7 @@ class Preview(QWidget):
         self.draw_mode = False
         self.empty_text = "Paste a video address above, or open a file from this PC"
         self._drag = None  # ("box", p0, p1) | ("band",) | ("split",)
+        self.logo = None  # (QImage, corner, size, opacity) drawn on the output picture
 
     def heightForWidth(self, w):
         return int(w * 9 / 16)
@@ -335,6 +336,26 @@ class Preview(QWidget):
     def set_mode(self, mode):
         self.mode = mode
         self.update()
+
+    def set_logo(self, logo):
+        self.logo = logo
+        self.update()
+
+    def _paint_logo(self, p, ox, oy, dw, dh, s):
+        from ..render import LOGO_SIZES, logo_position
+
+        img, corner, size, opacity = self.logo
+        H, W = self.frame.shape[:2]
+        lh = max(8, round(H * LOGO_SIZES.get(size, 0.14)))
+        lw = max(8, round(img.width() * lh / img.height()))
+        x, y = logo_position(W, H, lw, lh, corner)
+        p.save()
+        if self.mode == "split" and self._img_clean is not None:
+            cx = ox + dw * self.split
+            p.setClipRect(QRectF(cx, oy, ox + dw - cx, dh))
+        p.setOpacity(opacity)
+        p.drawImage(QRectF(ox + x * s, oy + y * s, lw * s, lh * s), img)
+        p.restore()
 
     # geometry
     def _geom(self):
@@ -373,6 +394,9 @@ class Preview(QWidget):
             p.restore()
         else:
             p.drawImage(target, self._img)
+
+        if self.logo is not None:
+            self._paint_logo(p, ox, oy, dw, dh, s)
 
         showing_original = self.mode == "original" or clean is None
         if self.interactive and showing_original:

@@ -36,6 +36,11 @@ class Options:
     tts_engine: str = "edge"  # "edge" (free) | "offline"
     voice: str = "en-US-AriaNeural"
     original_volume: float = 0.5  # music/ambience (original voice removed) kept under the dub
+    # channel logo drawn on every frame
+    logo_path: str | None = None
+    logo_corner: str = "top-right"  # top-left | top-right | bottom-left | bottom-right
+    logo_size: str = "medium"  # small | medium | large
+    logo_opacity: float = 0.9
     crf: int = 16  # x264 quality: 16 is visually lossless
 
 
@@ -167,9 +172,15 @@ class Pipeline:
             from .render import CaptionRenderer
 
             renderer = CaptionRenderer(eng_segs, info.width, info.height)
-        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer:
+        logo = None
+        if o.logo_path and Path(o.logo_path).exists():
+            from .render import LogoOverlay
+
+            logo = LogoOverlay(o.logo_path, info.width, info.height, o.logo_corner, o.logo_size, o.logo_opacity)
+            self.log(f"Adding logo: {Path(o.logo_path).name} ({o.logo_corner})")
+        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo:
             video_only = work / "video_clean.mp4"
-            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only)
+            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only, logo)
         else:
             video_only = src
 
@@ -192,7 +203,7 @@ class Pipeline:
         return final
 
     # --------------------------------------------------------- frame loop
-    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst):
+    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst, logo=None):
         from .inpaint import Inpainter, TemporalCache
 
         o = self.o
@@ -220,6 +231,8 @@ class Pipeline:
                 out = inp.inpaint(frame, mask, cache) if (inp and mask is not None) else frame.copy()
                 if renderer:
                     out = renderer.draw(out, t)
+                if logo:
+                    out = logo.draw(out)
                 enc.stdin.write(out.tobytes())
                 if self.preview and (idx % 12 == 0 or idx == total - 1):
                     self.preview(frame.copy(), out.copy(), idx, total)
