@@ -100,14 +100,63 @@ class LogoOverlay:
         return frame
 
 
+# --------------------------------------------------------------- short video
+SHORT_W, SHORT_H = 1080, 1920
+
+
+class ShortCanvas:
+    """Lays any video out on a vertical 1080x1920 (9:16) frame.
+
+    The whole picture is kept, sharp and uncropped, in the middle; the space above and
+    below is filled with a blurred, darkened, zoomed copy of the same frame.
+    """
+
+    def __init__(self, width: int, height: int, out_w: int = SHORT_W, out_h: int = SHORT_H):
+        self.W, self.H = out_w, out_h
+        s = min(out_w / width, out_h / height)
+        self.w = min(out_w, int(round(width * s / 2)) * 2)
+        self.h = min(out_h, int(round(height * s / 2)) * 2)
+        self.x, self.y = (out_w - self.w) // 2, (out_h - self.h) // 2
+        self.interp = 3 if s < 1 else 2  # cv2.INTER_AREA when shrinking, INTER_CUBIC when enlarging
+        # background: cover the canvas, worked out at 1/8 size so the blur stays fast
+        c = max(out_w / width, out_h / height) / 8
+        self.small = (max(2, int(width * c)), max(2, int(height * c)))
+        self.fills = self.w < out_w or self.h < out_h
+
+    @property
+    def below(self) -> int:
+        """Free space under the picture, in pixels."""
+        return self.H - (self.y + self.h)
+
+    def compose(self, frame: np.ndarray) -> np.ndarray:
+        import cv2
+
+        fg = cv2.resize(frame, (self.w, self.h), interpolation=self.interp)
+        if not self.fills:
+            return fg
+        sw, sh = self.small
+        bg = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+        bx, by = (sw - self.W // 8) // 2, (sh - self.H // 8) // 2
+        bg = bg[max(0, by):max(0, by) + self.H // 8, max(0, bx):max(0, bx) + self.W // 8]
+        bg = cv2.GaussianBlur(bg, (0, 0), 5)
+        bg = (bg.astype(np.uint16) * 155 >> 8).astype(np.uint8)  # darken to ~60% so the picture stands out
+        out = cv2.resize(bg, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
+        out[self.y:self.y + self.h, self.x:self.x + self.w] = fg
+        return out
+
+
 class CaptionRenderer:
-    def __init__(self, segs, width: int, height: int, size_ratio: float = 0.05, bottom_ratio: float = 0.07):
+    def __init__(self, segs, width: int, height: int, size_ratio: float = 0.05, bottom_ratio: float = 0.07,
+                 top: int | None = None):
+        """``top``: put the captions' top edge at this y (used for the space under a Short's picture)."""
         self.segs = segs
         self.starts = [s.start for s in segs]
         self.W, self.H = width, height
-        self.font = _font(max(18, int(height * size_ratio)))
-        self.stroke = max(2, int(height * size_ratio * 0.09))
+        side = min(width, height)  # same text size on wide and vertical frames
+        self.font = _font(max(18, int(side * size_ratio)))
+        self.stroke = max(2, int(side * size_ratio * 0.09))
         self.bottom = int(height * bottom_ratio)
+        self.top = top
         self._cache: dict[int, tuple] = {}
 
     def _wrap(self, text: str, draw: ImageDraw.ImageDraw):
@@ -151,7 +200,7 @@ class CaptionRenderer:
         rgb, alpha = self._image(i)
         h, w = alpha.shape[:2]
         x = max(0, (self.W - w) // 2)
-        y = max(0, self.H - self.bottom - h)
+        y = self.top if self.top is not None else max(0, self.H - self.bottom - h)
         h, w = min(h, self.H - y), min(w, self.W - x)
         roi = frame[y:y + h, x:x + w].astype(np.float32)
         a = alpha[:h, :w]

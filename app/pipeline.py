@@ -42,6 +42,8 @@ class Options:
     logo_size: str = "medium"  # small | medium | large
     logo_opacity: float = 0.9
     logo_edge: bool = True  # thin white sticker border, readable on any colour
+    # vertical short (YouTube Shorts / Reels / TikTok)
+    short_format: bool = False  # 1080x1920: full picture in the middle, blurred copy behind it
     crf: int = 16  # x264 quality: 16 is visually lossless
 
 
@@ -168,27 +170,39 @@ class Pipeline:
         self._check()
 
         # 5. frame-by-frame: erase + draw English captions
+        canvas = None
+        out_w, out_h = info.width, info.height
+        if o.short_format:
+            from .render import ShortCanvas
+
+            canvas = ShortCanvas(info.width, info.height)
+            out_w, out_h = canvas.W, canvas.H
+            self.log(f"Short format: {out_w}x{out_h}, picture {canvas.w}x{canvas.h}"
+                     + (" on a blurred background" if canvas.fills else ""))
         renderer = None
         if o.burn_subs and eng_segs:
             from .render import CaptionRenderer
 
-            renderer = CaptionRenderer(eng_segs, info.width, info.height)
+            top = None
+            if canvas is not None and canvas.below >= out_h * 0.14:
+                top = canvas.y + canvas.h + int(out_h * 0.025)  # in the space under the picture
+            renderer = CaptionRenderer(eng_segs, out_w, out_h, top=top)
         logo = None
         if o.logo_path and Path(o.logo_path).exists():
             from .render import LogoOverlay
 
-            logo = LogoOverlay(o.logo_path, info.width, info.height, o.logo_corner, o.logo_size,
+            logo = LogoOverlay(o.logo_path, out_w, out_h, o.logo_corner, o.logo_size,
                                o.logo_opacity, o.logo_edge)
             self.log(f"Adding logo: {Path(o.logo_path).name} ({o.logo_corner})")
-        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo:
+        if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo or canvas:
             video_only = work / "video_clean.mp4"
-            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only, logo)
+            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only, logo, canvas)
         else:
             video_only = src
 
         # 6. mux
         self.progress("Saving", 0)
-        final = out_dir / f"{src.stem} [EN].mp4"
+        final = out_dir / f"{src.stem} [EN{' Short' if o.short_format else ''}].mp4"
         args = ["-i", str(video_only)]
         args += ["-i", str(audio_path)] if audio_path else ["-i", str(src)]
         maps = ["-map", "0:v:0"]
@@ -205,14 +219,14 @@ class Pipeline:
         return final
 
     # --------------------------------------------------------- frame loop
-    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst, logo=None):
+    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst, logo=None, canvas=None):
         from .inpaint import Inpainter, TemporalCache
 
         o = self.o
         inp = Inpainter(o.inpaint_engine, self.log) if (wm_mask is not None or cap_track) else None
         cache = TemporalCache()
         enc = ff.popen(
-            ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{info.width}x{info.height}",
+            ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{canvas.W}x{canvas.H}" if canvas else f"{info.width}x{info.height}",
              "-r", f"{info.fps:.6f}", "-i", "pipe:0",
              "-c:v", "libx264", "-crf", str(o.crf), "-preset", "medium",
              "-pix_fmt", "yuv420p", "-an", str(dst)],
@@ -231,13 +245,16 @@ class Pipeline:
                     if cm is not None:
                         mask = cm if mask is None else (mask | cm)
                 out = inp.inpaint(frame, mask, cache) if (inp and mask is not None) else frame.copy()
+                if canvas:
+                    out = canvas.compose(out)
                 if renderer:
                     out = renderer.draw(out, t)
                 if logo:
                     out = logo.draw(out)
                 enc.stdin.write(out.tobytes())
                 if self.preview and (idx % 12 == 0 or idx == total - 1):
-                    self.preview(frame.copy(), out.copy(), idx, total)
+                    before = canvas.compose(frame) if canvas else frame.copy()
+                    self.preview(before, out.copy(), idx, total)
                 if idx % 10 == 0:
                     f = (idx + 1) / total
                     eta = (time.time() - t0) / f * (1 - f) if f > 0 else 0

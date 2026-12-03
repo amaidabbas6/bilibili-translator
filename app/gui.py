@@ -308,6 +308,14 @@ class SetupPage(QWidget):
         self.logo_opacity.setAccessibleName("Logo opacity")
         l4.addWidget(self.logo_opacity)
         sl.addWidget(c4)
+
+        c5, l5 = card()
+        self.short_on = Toggle(False, "Make a vertical Short")
+        h, _ = card_header("film", T.AMBER, "Vertical Short (9:16)", "1080×1920 · full picture, blurred fill", self.short_on)
+        self.short_on.setToolTip("For YouTube Shorts, Reels and TikTok.\nThe whole picture stays sharp in the middle; a blurred copy fills\n"
+                                 "the space above and below, and the English captions go under the picture.")
+        l5.addLayout(h)
+        sl.addWidget(c5)
         sl.addStretch(1)
 
         scroll = QScrollArea()
@@ -707,6 +715,8 @@ class MainWindow(QMainWindow):
             seg.changed.connect(lambda _: self._update_estimate())
         s.btn_logo.clicked.connect(self.on_pick_logo)
         s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
+        s.short_on.setChecked(str(self.settings.value("short/enabled", False)).lower() in ("true", "1"))
+        s.short_on.toggled.connect(lambda on: (self.settings.setValue("short/enabled", on), self._update_estimate()))
         s.logo_corner.currentIndexChanged.connect(lambda _: self._logo_changed())
         s.logo_size.changed.connect(lambda _: self._logo_changed())
         s.logo_edge.toggled.connect(lambda _: self._logo_changed())
@@ -816,6 +826,7 @@ class MainWindow(QMainWindow):
             logo_path=self.logo_path if (s.logo_on.isChecked() and self.logo_path) else None,
             logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
             logo_opacity=s.logo_opacity.value() / 100, logo_edge=s.logo_edge.isChecked(),
+            short_format=s.short_on.isChecked(),
         )
 
     def _estimate(self, o: Options) -> dict:
@@ -833,8 +844,9 @@ class MainWindow(QMainWindow):
         est["voice"] = (lines * 1.2 + (dur * 3.0 if o.original_volume > 0 else 0)) if o.dub_audio else 0
         areas = (1 if o.remove_watermark else 0) + (0.7 if o.remove_captions else 0)
         per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
-        rendering = areas > 0 or o.burn_subs or bool(o.logo_path)
-        est["clean"] = (info.frames * (0.03 * px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
+        rendering = areas > 0 or o.burn_subs or bool(o.logo_path) or o.short_format
+        enc_px = (1080 * 1920 / (854 * 480)) if o.short_format else px
+        est["clean"] = (info.frames * (0.03 * enc_px + areas * per) + (dur * 0.05 if o.remove_captions else 0)) if rendering else 0
         est["export"] = 2 + dur * 0.01
         return est
 
