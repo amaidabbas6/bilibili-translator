@@ -24,7 +24,7 @@ def _font(size: int):
 
 
 # ----------------------------------------------------------------------- logo
-LOGO_SIZES = {"small": 0.10, "medium": 0.14, "large": 0.20}  # logo height as a share of the frame height
+LOGO_SIZES = {"small": 0.10, "medium": 0.14, "large": 0.20}  # logo height as a share of the frame's shorter side
 LOGO_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 
@@ -47,8 +47,13 @@ def load_logo(path) -> Image.Image:
     return img.crop(box) if box else img
 
 
+def logo_height(W: int, H: int, size: str) -> int:
+    """Measured from the shorter side, so a vertical (phone) video gets the same-sized logo."""
+    return max(8, int(round(min(W, H) * LOGO_SIZES.get(size, 0.14))))
+
+
 def logo_position(W: int, H: int, w: int, h: int, corner: str) -> tuple[int, int]:
-    m = int(round(H * 0.035))
+    m = int(round(min(W, H) * 0.035))
     x = m if corner.endswith("left") else W - w - m
     y = m if corner.startswith("top") else H - h - m
     return x, y
@@ -60,7 +65,7 @@ class LogoOverlay:
     def __init__(self, path, width: int, height: int, corner: str = "top-right",
                  size: str = "medium", opacity: float = 0.9):
         img = load_logo(path)
-        th = max(8, int(round(height * LOGO_SIZES.get(size, 0.14))))
+        th = logo_height(width, height, size)
         tw = max(8, int(round(img.width * th / img.height)))
         img = img.resize((tw, th), Image.LANCZOS)
         arr = np.asarray(img).astype(np.float32)

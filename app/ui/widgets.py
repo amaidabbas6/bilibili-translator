@@ -342,11 +342,11 @@ class Preview(QWidget):
         self.update()
 
     def _paint_logo(self, p, ox, oy, dw, dh, s):
-        from ..render import LOGO_SIZES, logo_position
+        from ..render import logo_height, logo_position
 
         img, corner, size, opacity = self.logo
         H, W = self.frame.shape[:2]
-        lh = max(8, round(H * LOGO_SIZES.get(size, 0.14)))
+        lh = logo_height(W, H, size)
         lw = max(8, round(img.width() * lh / img.height()))
         x, y = logo_position(W, H, lw, lh, corner)
         p.save()
