@@ -41,6 +41,7 @@ class Options:
     logo_corner: str = "top-right"  # top-left | top-right | bottom-left | bottom-right
     logo_size: str = "medium"  # small | medium | large
     logo_opacity: float = 0.9
+    logo_edge: bool = True  # thin white sticker border, readable on any colour
     crf: int = 16  # x264 quality: 16 is visually lossless
 
 
@@ -176,7 +177,8 @@ class Pipeline:
         if o.logo_path and Path(o.logo_path).exists():
             from .render import LogoOverlay
 
-            logo = LogoOverlay(o.logo_path, info.width, info.height, o.logo_corner, o.logo_size, o.logo_opacity)
+            logo = LogoOverlay(o.logo_path, info.width, info.height, o.logo_corner, o.logo_size,
+                               o.logo_opacity, o.logo_edge)
             self.log(f"Adding logo: {Path(o.logo_path).name} ({o.logo_corner})")
         if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo:
             video_only = work / "video_clean.mp4"

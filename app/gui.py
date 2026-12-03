@@ -294,6 +294,9 @@ class SetupPage(QWidget):
         self.logo_size = Segmented([("Small", "small"), ("Medium", "medium"), ("Large", "large")], current="medium", compact=True)
         self.logo_size.setFixedWidth(220)
         l4.addWidget(inset_row("Size", self.logo_size))
+        self.logo_edge = Toggle(True, "White edge")
+        self.logo_edge.setToolTip("A thin white border, like a sticker, so the logo stands out\non dark scenes and on colours that match the logo.")
+        l4.addLayout(setting_row("White edge", self.logo_edge))
         orow = QHBoxLayout()
         orow.addWidget(label("Opacity", "muted"), 1)
         self.logo_op_val = label("90%")
@@ -621,22 +624,29 @@ class MainWindow(QMainWindow):
         s.logo_corner.setCurrentIndex(max(0, i))
         s.logo_size.set_value(st.value("logo/size", "medium", str))
         s.logo_opacity.setValue(int(st.value("logo/opacity", 90)))
+        s.logo_edge.setChecked(str(st.value("logo/edge", True)).lower() in ("true", "1"))
         self._logo_img = None
+        self._logo_imgs = {}
         if path:
             self._set_logo_file(path)
         s.logo_on.setChecked(str(enabled).lower() in ("true", "1") and bool(self.logo_path))
         self._logo_changed()
 
     def _set_logo_file(self, path):
-        from .render import load_logo
+        from .render import add_white_edge, load_logo
 
         try:
             im = load_logo(path)
         except Exception as e:
             QMessageBox.warning(self, "Logo", f"Could not open this image:\n{e}")
             return False
-        data = im.tobytes("raw", "RGBA")
-        self._logo_img = QImage(data, im.width, im.height, im.width * 4, QImage.Format_RGBA8888).copy()
+
+        def qimg(pil):
+            return QImage(pil.tobytes("raw", "RGBA"), pil.width, pil.height, pil.width * 4,
+                          QImage.Format_RGBA8888).copy()
+
+        self._logo_imgs = {False: qimg(im), True: qimg(add_white_edge(im))}
+        self._logo_img = self._logo_imgs[False]
         self.logo_path = path
         s = self.setup
         s.logo_thumb.setPixmap(QPixmap.fromImage(self._logo_img).scaled(
@@ -656,10 +666,10 @@ class MainWindow(QMainWindow):
     def _logo_changed(self):
         s = self.setup
         on = s.logo_on.isChecked() and self._logo_img is not None
-        for w in (s.logo_corner, s.logo_size, s.logo_opacity):
+        for w in (s.logo_corner, s.logo_size, s.logo_opacity, s.logo_edge):
             w.setEnabled(s.logo_on.isChecked())
         s.logo_sub.setText("Drawn sharp on every frame" if self.logo_path else "Choose a PNG or WEBP image")
-        s.preview.set_logo((self._logo_img, s.logo_corner.currentData(), s.logo_size.value(),
+        s.preview.set_logo((self._logo_imgs.get(s.logo_edge.isChecked(), self._logo_img), s.logo_corner.currentData(), s.logo_size.value(),
                             s.logo_opacity.value() / 100) if on else None)
         st = self.settings
         st.setValue("logo/path", self.logo_path)
@@ -667,6 +677,7 @@ class MainWindow(QMainWindow):
         st.setValue("logo/corner", s.logo_corner.currentData())
         st.setValue("logo/size", s.logo_size.value())
         st.setValue("logo/opacity", s.logo_opacity.value())
+        st.setValue("logo/edge", s.logo_edge.isChecked())
 
     # ------------------------------------------------------------ wiring
     def _wire(self):
@@ -698,6 +709,7 @@ class MainWindow(QMainWindow):
         s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
         s.logo_corner.currentIndexChanged.connect(lambda _: self._logo_changed())
         s.logo_size.changed.connect(lambda _: self._logo_changed())
+        s.logo_edge.toggled.connect(lambda _: self._logo_changed())
         s.logo_opacity.valueChanged.connect(lambda v: (s.logo_op_val.setText(f"{v}%"), self._logo_changed()))
 
         p = self.proc
@@ -803,7 +815,7 @@ class MainWindow(QMainWindow):
             original_volume=s.music.value() / 100,
             logo_path=self.logo_path if (s.logo_on.isChecked() and self.logo_path) else None,
             logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
-            logo_opacity=s.logo_opacity.value() / 100,
+            logo_opacity=s.logo_opacity.value() / 100, logo_edge=s.logo_edge.isChecked(),
         )
 
     def _estimate(self, o: Options) -> dict:

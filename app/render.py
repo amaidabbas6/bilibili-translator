@@ -47,6 +47,23 @@ def load_logo(path) -> Image.Image:
     return img.crop(box) if box else img
 
 
+def add_white_edge(img: Image.Image) -> Image.Image:
+    """Thin white 'sticker' border around the logo so it stands out on any colour
+    (dark scenes, or backgrounds that match the logo's own colours)."""
+    import cv2
+
+    k = max(2, int(round(img.height * 0.035)))
+    pad = k + 2
+    a = np.pad(np.asarray(img).astype(np.float32), ((pad, pad), (pad, pad), (0, 0)))
+    A = a[..., 3:4] / 255.0
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    edge = cv2.dilate((A[..., 0] > 0.5).astype(np.uint8), disk).astype(np.float32)
+    edge = cv2.GaussianBlur(edge, (3, 3), 0)[..., None]  # smooth outer rim
+    rgb = 255.0 * (1 - A) + a[..., :3] * A
+    alpha = np.maximum(edge, A) * 255.0
+    return Image.fromarray(np.dstack([rgb, alpha]).clip(0, 255).astype(np.uint8), "RGBA")
+
+
 def logo_height(W: int, H: int, size: str) -> int:
     """Measured from the shorter side, so a vertical (phone) video gets the same-sized logo."""
     return max(8, int(round(min(W, H) * LOGO_SIZES.get(size, 0.14))))
@@ -63,8 +80,10 @@ class LogoOverlay:
     """Draws the channel logo on every frame at full resolution."""
 
     def __init__(self, path, width: int, height: int, corner: str = "top-right",
-                 size: str = "medium", opacity: float = 0.9):
+                 size: str = "medium", opacity: float = 0.9, edge: bool = True):
         img = load_logo(path)
+        if edge:
+            img = add_white_edge(img)
         th = logo_height(width, height, size)
         tw = max(8, int(round(img.width * th / img.height)))
         img = img.resize((tw, th), Image.LANCZOS)
