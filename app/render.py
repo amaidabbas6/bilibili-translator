@@ -53,7 +53,7 @@ def logo_height(W: int, H: int, size: str) -> int:
 
 
 def logo_position(W: int, H: int, w: int, h: int, corner: str) -> tuple[int, int]:
-    m = int(round(min(W, H) * 0.035))
+    m = int(round(min(W, H) * 0.05))  # 5%: inside the safe area on screens that crop edges
     x = m if corner.endswith("left") else W - w - m
     y = m if corner.startswith("top") else H - h - m
     return x, y
