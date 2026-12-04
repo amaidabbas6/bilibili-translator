@@ -11,7 +11,7 @@ from .ffmpeg_utils import VideoInfo, iter_frames, read_frame
 
 # ----------------------------------------------------------------- watermark
 def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log=print) -> np.ndarray:
-    """Return a uint8 mask (0/255) of pixels that stay identical across the video.
+    """Return a uint8 mask (0/255) covering logos/text drawn in a fixed place on the video.
 
     A watermark is drawn on top of every frame, so its edges are present in
     (almost) every sampled frame while real content moves. ``regions`` is an
@@ -22,16 +22,16 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
     dur = max(info.duration, 1.0)
     times = np.linspace(dur * 0.03, dur * 0.97, samples)
     edge_count = np.zeros((H, W), np.float32)
-    grays = []
-    for i, t in enumerate(times):
-        f = read_frame(path, float(t))
-        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-        grays.append(g)
-        edge_count += (cv2.Canny(g, 60, 160) > 0)
+    for t in times:
+        g = cv2.cvtColor(read_frame(path, float(t)), cv2.COLOR_BGR2GRAY)
+        # low thresholds: thin, semi-transparent white text on bright scenes has faint edges
+        edge_count += (cv2.Canny(g, 30, 90) > 0)
+    # An edge found in the same place in most samples (taken from different scenes) is
+    # drawn on top of the video. No "pixel stays the same" test: a see-through logo
+    # lets the scene show through, so its pixels change even though its outline doesn't.
     freq = edge_count / len(times)
-    stack = np.stack(grays).astype(np.float32)
-    low_var = stack.std(axis=0) < 18  # semi-transparent logos still vary a bit
-    static = ((freq > 0.55) & low_var).astype(np.uint8) * 255
+    static = (freq > 0.5).astype(np.uint8) * 255
+    strong = freq > 0.8  # a logo is there nearly all the time; a caption only for a while
 
     allowed = np.zeros((H, W), np.uint8)
     if regions:
@@ -45,16 +45,23 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
         allowed[:, -bw // 2:] = 255
     static &= allowed
 
-    # strokes -> words, drop specks, then cover each piece with a padded solid box:
+    # join letters into whole words/logos, then cover each with a padded solid box:
     # edge detection misses the soft outline/shadow of a logo, which would leave a ghost.
-    static = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(static, 8)
+    k = max(9, H // 60)
+    blob = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(blob, 8)
     clean = np.zeros_like(static)
-    pad = max(4, H // 120)
+    pad = max(6, H // 90)
     for i in range(1, n):
         x, y, w, h, area = stats[i]
-        if area >= 40:
-            clean[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad] = 255
+        part = lab == i
+        edges = int((static[part] > 0).sum())
+        seeds = int(strong[part].sum())
+        if edges < 60 or seeds < 40 or seeds < edges * 0.35:
+            continue  # specks, or text that is only on screen part of the time (captions)
+        if (w > W * 0.5 and h < H * 0.02) or (h > H * 0.5 and w < W * 0.02):
+            continue  # a long straight line: the edge of black bars, not a logo
+        clean[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad] = 255
     # a user-drawn box with nothing detected inside -> remove the whole box
     if regions:
         for x, y, w, h in regions:
