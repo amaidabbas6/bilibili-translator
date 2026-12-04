@@ -92,14 +92,21 @@ class _Google:
 
     def translate(self, text: str) -> str:
         import json
+        import urllib.error
         import urllib.parse
         import urllib.request
 
         data = urllib.parse.urlencode(
             {"client": "gtx", "sl": self.source, "tl": "en", "dt": "t", "q": text}).encode()
         req = urllib.request.Request(self.URL, data=data, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            js = json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                js = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code != 400 or self.source == "auto":
+                raise
+            self.source = "auto"  # a language code Google doesn't know (e.g. Whisper's "nn"): let it detect
+            return self.translate(text)
         return "".join(part[0] for part in js[0] if part and part[0])
 
 

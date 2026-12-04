@@ -32,7 +32,10 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
     # lets the scene show through, so its pixels change even though its outline doesn't.
     freq = edge_count / len(times)
     static = (freq > 0.5).astype(np.uint8) * 255
-    strong = freq > 0.8  # a logo is there nearly all the time; a caption only for a while
+    # A logo's outline is there nearly all the time (most of it in >70% of samples, even when
+    # bright scenes hide a white logo now and then); a caption's only while that line is up
+    # (measured: logos 77-95% of their outline above 0.7, captions 0-6%).
+    strong = freq > 0.7
 
     allowed = np.zeros((H, W), np.uint8)
     if regions:
@@ -58,7 +61,7 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
         part = lab == i
         edges = int((static[part] > 0).sum())
         seeds = int(strong[part].sum())
-        if edges < 60 or seeds < 40 or seeds < edges * 0.35:
+        if edges < 60 or seeds < 40 or seeds < edges * 0.5:
             continue  # specks, or text that is only on screen part of the time (captions)
         if (w > W * 0.5 and h < H * 0.02) or (h > H * 0.5 and w < W * 0.02):
             continue  # a long straight line: the edge of black bars, not a logo
@@ -105,21 +108,56 @@ class CaptionTrack:
         if key != self._key:
             m = np.zeros(self.shape, np.uint8)
             for j in key:
-                cv2.fillPoly(m, self.masks[j], 255)
+                for poly in self.masks[j]:  # one at a time: fillPoly leaves overlaps of a list empty
+                    cv2.fillPoly(m, [poly], 255)
             # pad to cover text outlines and shadows
             self._mask = cv2.dilate(m, np.ones((9, 9), np.uint8))
             self._key = key
         return self._mask
 
 
+def _caption_box(img, x0, y0, x1, y1, lh=None):
+    """The solid background box behind a caption line (e.g. black text on a white card), or None.
+
+    Erasing only the letters would leave the box behind as a smudge. Works in ``img`` pixels.
+    """
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(W, int(x1)), min(H, int(y1))
+    lh = max(4, int(lh or (y1 - y0)))  # one text line's height (the block may hold several)
+    roi = img[y0:y1, x0:x1].reshape(-1, 3).astype(np.int16)
+    if len(roi) < 16:
+        return None
+    lum = roi.sum(axis=1)
+    bg = np.median(roi[lum >= np.median(lum)], axis=0) if lum.mean() > 380 else np.median(roi[lum <= np.median(lum)], axis=0)
+    wx0, wy0 = max(0, x0 - 2 * lh), max(0, y0 - lh)
+    wx1, wy1 = min(W, x1 + 2 * lh), min(H, y1 + lh)
+    win = img[wy0:wy1, wx0:wx1].astype(np.int16)
+    close = (np.abs(win - bg).max(axis=2) < 28).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(close, 8)
+    inside = lab[y0 - wy0:y1 - wy0, x0 - wx0:x1 - wx0]
+    ids, counts = np.unique(inside[inside > 0], return_counts=True)
+    if not len(ids):
+        return None
+    i = int(ids[counts.argmax()])
+    if counts.max() < inside.size * 0.4:
+        return None  # behind the letters is not one flat colour: plain outlined text, no box
+    bx, by, bw, bhh = stats[i, :4]
+    if bx == 0 or by == 0 or bx + bw >= wx1 - wx0 or by + bhh >= wy1 - wy0:
+        return None  # flat colour runs on past the window: a plain wall or sky, not a caption card
+    return wx0 + bx, wy0 + by, wx0 + bx + bw, wy0 + by + bhh
+
+
 def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float = 4.0,
                     log=print, progress=None, cancel_event=None) -> CaptionTrack:
-    """OCR the caption band a few times per second and build tight text masks."""
+    """OCR the caption band a few times per second and build masks for the caption text
+    (and the solid box behind it, if there is one)."""
     from rapidocr_onnxruntime import RapidOCR
 
     ocr = RapidOCR()
     H, W = info.height, info.width
-    y0, y1 = int(H * band[0]), int(H * band[1])
+    band_y = int(H * band[0])
+    # look a little above the caption line too: a two-line caption may start above it
+    y0, y1 = int(H * max(0.0, band[0] - 0.15)), int(H * band[1])
     bh = y1 - y0
     # decode a cropped, half-res, low-fps stream: very fast
     scale = 0.5 if W > 1000 else 1.0
@@ -127,34 +165,102 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
     vf = f"fps={sample_fps},crop={W}:{bh}:0:{y0},scale={sw}:{sh}"
     total = max(1, int(info.duration * sample_fps))
     times, masks, texts = [], [], []
-    found = 0
+    blocks_at = []  # per sample: [(text block rect in frame pixels, its box polygon or None)]
+    found = boxed = 0
     for k, small in enumerate(iter_frames(path, info, vf=vf, size=(sw, sh))):
         if cancel_event is not None and cancel_event.is_set():
             break
         res, _ = ocr(small)
-        polys, lines = [], []
+        items = []
         for box, text, score in res or []:
             if float(score) < 0.3 or len(str(text).strip()) == 0:
                 continue
-            pts = np.array(box, np.float32) / scale + [0, y0]
-            lx0, ly0 = pts.min(axis=0)
-            lx1, ly1 = pts.max(axis=0)
-            lines.append((float(lx0), float(ly0), float(lx1), float(ly1), str(text).strip(), float(score)))
-            # Widen each line by ~1 character per side: short leading/trailing pieces such as
-            # "ä¸€ã€" are often read as separate low-confidence boxes and would be left behind.
-            x0, y0b = pts.min(axis=0)
-            x1, y1b = pts.max(axis=0)
-            pad = (y1b - y0b) * 2.5
-            x0, x1 = max(0, x0 - pad), min(W - 1, x1 + pad)
-            polys.append(np.array([[x0, y0b], [x1, y0b], [x1, y1b], [x0, y1b]], np.int32))
+            p = np.array(box, np.float32)
+            sx0, sy0 = p.min(axis=0)
+            sx1, sy1 = p.max(axis=0)
+            items.append([sx0, sy0, sx1, sy1, str(text).strip(), float(score)])
+        # lines inside the caption area, plus lines directly above them that belong to the same caption
+        in_band = [it for it in items if (it[1] + it[3]) / 2 / scale + y0 >= band_y]
+        above = [it for it in items if it not in in_band]
+        grew = True
+        while grew and above:
+            grew = False
+            for a in list(above):
+                for c in in_band:
+                    lh = max(a[3] - a[1], c[3] - c[1])
+                    gap = c[1] - a[3]
+                    overlap = min(a[2], c[2]) - max(a[0], c[0])
+                    if -0.3 * lh <= gap <= 1.0 * lh and overlap > 0:
+                        in_band.append(a)
+                        above.remove(a)
+                        grew = True
+                        break
+        polys, lines = [], []
+        # lines stacked on top of each other form one caption; its background box holds them all
+        blocks = []
+        for it in sorted(in_band, key=lambda it: it[1]):
+            for b in blocks:
+                last = b[-1]
+                lh = max(it[3] - it[1], last[3] - last[1])
+                if -0.3 * lh <= it[1] - last[3] <= 1.0 * lh and min(it[2], last[2]) - max(it[0], last[0]) > 0:
+                    b.append(it)
+                    break
+            else:
+                blocks.append([it])
+        here = []
+        for b in blocks:
+            lh = max(it[3] - it[1] for it in b)
+            rect = (min(it[0] for it in b) / scale, min(it[1] for it in b) / scale + y0,
+                    max(it[2] for it in b) / scale, max(it[3] for it in b) / scale + y0)
+            card = _caption_box(small, min(it[0] for it in b), min(it[1] for it in b),
+                                max(it[2] for it in b), max(it[3] for it in b), lh)
+            if card is not None:
+                bx0, by0, bx1, by1 = card
+                bx0, bx1 = bx0 / scale, bx1 / scale
+                by0, by1 = by0 / scale + y0, by1 / scale + y0
+                pad = 3 / scale
+                card = np.array([[bx0 - pad, by0 - pad], [bx1 + pad, by0 - pad],
+                                 [bx1 + pad, by1 + pad], [bx0 - pad, by1 + pad]], np.int32)
+                polys.append(card)
+                boxed += 1
+            here.append((rect, card))
+        for sx0, sy0, sx1, sy1, text, score in in_band:
+            fx0, fy0, fx1, fy1 = sx0 / scale, sy0 / scale + y0, sx1 / scale, sy1 / scale + y0
+            lines.append((float(fx0), float(fy0), float(fx1), float(fy1), text, score))
+            # Widen each line by ~1 character per side: short leading/trailing pieces are often
+            # read as separate low-confidence boxes and would be left behind.
+            pad = (fy1 - fy0) * 2.5
+            x0, x1 = max(0, fx0 - pad), min(W - 1, fx1 + pad)
+            polys.append(np.array([[x0, fy0], [x1, fy0], [x1, fy1], [x0, fy1]], np.int32))
         if polys:
             found += 1
         times.append(k / sample_fps)
         masks.append(polys or None)
         texts.append(lines or None)
+        blocks_at.append(here)
         if progress:
             progress(min(1.0, (k + 1) / total))
-    log(f"Burned-in captions found in {found}/{len(times)} samples")
+    # A caption stays up for seconds. Where its box wasn't recognised in one sample (e.g. a white
+    # cup rim touching a white box), reuse the box found for the same caption a moment before/after.
+    def same(r, q):
+        ix = max(0.0, min(r[2], q[2]) - max(r[0], q[0]))
+        iy = max(0.0, min(r[3], q[3]) - max(r[1], q[1]))
+        a = (r[2] - r[0]) * (r[3] - r[1]) + (q[2] - q[0]) * (q[3] - q[1]) - ix * iy
+        return a > 0 and ix * iy / a > 0.7
+    for k, here in enumerate(blocks_at):
+        for rect, card in here:
+            if card is not None:
+                continue
+            for d in (1, -1, 2, -2, 3, -3, 4, -4, 6, -6, 8, -8):
+                j = k + d
+                if 0 <= j < len(blocks_at):
+                    match = next((c for r, c in blocks_at[j] if c is not None and same(rect, r)), None)
+                    if match is not None:
+                        masks[k] = (masks[k] or []) + [match]
+                        boxed += 1
+                        break
+    log(f"Burned-in captions found in {found}/{len(times)} samples"
+        + (f" ({boxed} on a background box, erased with the box)" if boxed else ""))
     return CaptionTrack(times, masks, (H, W), texts, sample_fps)
 
 
@@ -203,7 +309,8 @@ def screen_text_segments(track: CaptionTrack, wm_mask=None, min_score: float = 0
     # Fixed text: the same words in the same place for a long time (channel names, logos
     # the watermark finder missed). Captions change every few seconds, so they never qualify.
     n = len(lines_per_sample)
-    long_time = max(n * 0.3, 30 * track.fps)
+    # long video: 30s+ in one place; short clip: most of the clip (a caption is up a few seconds)
+    long_time = min(max(n * 0.3, 30 * track.fps), n * 0.6)
     by_place = {}
     for keep in lines_per_sample:
         for _, _, text, place in keep:

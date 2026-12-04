@@ -108,11 +108,13 @@ class ShortCanvas:
     """Lays any video out on a vertical 1080x1920 (9:16) frame.
 
     The whole picture is kept, sharp and uncropped, in the middle; the space above and
-    below is filled with a blurred, darkened, zoomed copy of the same frame.
+    below is black (``fill="black"``) or a blurred, darkened, zoomed copy of the frame (``"blur"``).
     """
 
-    def __init__(self, width: int, height: int, out_w: int = SHORT_W, out_h: int = SHORT_H):
+    def __init__(self, width: int, height: int, out_w: int = SHORT_W, out_h: int = SHORT_H,
+                 fill: str = "black"):
         self.W, self.H = out_w, out_h
+        self.fill = fill
         s = min(out_w / width, out_h / height)
         self.w = min(out_w, int(round(width * s / 2)) * 2)
         self.h = min(out_h, int(round(height * s / 2)) * 2)
@@ -134,6 +136,10 @@ class ShortCanvas:
         fg = cv2.resize(frame, (self.w, self.h), interpolation=self.interp)
         if not self.fills:
             return fg
+        if self.fill != "blur":
+            out = np.zeros((self.H, self.W, 3), np.uint8)
+            out[self.y:self.y + self.h, self.x:self.x + self.w] = fg
+            return out
         sw, sh = self.small
         bg = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
         bx, by = (sw - self.W // 8) // 2, (sh - self.H // 8) // 2

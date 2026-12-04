@@ -97,7 +97,8 @@ class Options:
     logo_opacity: float = 0.9
     logo_edge: bool = True  # thin white sticker border, readable on any colour
     # vertical short (YouTube Shorts / Reels / TikTok)
-    short_format: bool = False  # 1080x1920: full picture in the middle, blurred copy behind it
+    short_format: bool = False  # 1080x1920 with the full picture in the middle
+    short_fill: str = "black"  # space above/below the picture: "black" bars or "blur" (blurred copy)
     crf: int = 16  # x264 quality: 16 is visually lossless
 
 
@@ -173,8 +174,11 @@ class Pipeline:
                 wav16, o.whisper_model, o.translator, self.log,
                 lambda f: self.progress("Recognising speech", f), self.cancel, info.duration, stats)
             self._check()
+        from_screen = False
         if read_screen:
+            before = eng_segs
             lang, orig, eng_segs = self._maybe_screen_text(cap_found, wm_found, info, lang, orig, eng_segs, stats)
+            from_screen = eng_segs is not before
         if eng_segs:
             from .speech import write_srt
 
@@ -186,7 +190,10 @@ class Pipeline:
 
         # 3. English audio
         audio_path = None  # None -> keep original audio stream
-        if o.dub_audio and eng_segs and lang != "en":
+        if o.dub_audio and from_screen:
+            # the video had captions but no narration: replace the captions, keep the sound as it is
+            self.log("Captions came from the text on screen, not speech - keeping original audio")
+        elif o.dub_audio and eng_segs and lang != "en":
             from .tts import SR, synthesize_track
 
             self.progress("Generating English voice", 0)
@@ -236,10 +243,11 @@ class Pipeline:
         if o.short_format:
             from .render import ShortCanvas
 
-            canvas = ShortCanvas(info.width, info.height)
+            canvas = ShortCanvas(info.width, info.height, fill=o.short_fill)
             out_w, out_h = canvas.W, canvas.H
             self.log(f"Short format: {out_w}x{out_h}, picture {canvas.w}x{canvas.h}"
-                     + (" on a blurred background" if canvas.fills else ""))
+                     + ((" on a blurred background" if o.short_fill == "blur" else " with black bars")
+                        if canvas.fills else ""))
         renderer = None
         if o.burn_subs and eng_segs:
             from .render import CaptionRenderer

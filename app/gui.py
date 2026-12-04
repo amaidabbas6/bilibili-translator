@@ -337,10 +337,16 @@ class SetupPage(QWidget):
 
         c5, l5 = card()
         self.short_on = Toggle(False, "Make a vertical Short")
-        h, _ = card_header("film", T.AMBER, "Vertical Short (9:16)", "1080×1920 · full picture, blurred fill", self.short_on)
+        h, _ = card_header("film", T.AMBER, "Vertical Short (9:16)", "1080×1920 · full picture, nothing cropped", self.short_on)
         self.short_on.setToolTip("For YouTube Shorts, Reels and TikTok.\nThe whole picture stays sharp in the middle; a blurred copy fills\n"
                                  "the space above and below, and the English captions go under the picture.")
         l5.addLayout(h)
+        self.short_fill = Segmented([("Black bars", "black"), ("Blurred", "blur")], current="black", compact=True)
+        self.short_fill.setFixedWidth(220)
+        self.short_fill.setAccessibleName("Short background")
+        self.short_fill.setToolTip("What fills the space above and below the picture.\n"
+                                   "Black bars: no blur anywhere. Blurred: a blurred copy of the video.")
+        l5.addWidget(inset_row("Background", self.short_fill))
         sl.addWidget(c5)
 
         c6, l6 = card()
@@ -761,6 +767,8 @@ class MainWindow(QMainWindow):
         s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
         s.short_on.setChecked(str(self.settings.value("short/enabled", False)).lower() in ("true", "1"))
         s.short_on.toggled.connect(lambda on: (self.settings.setValue("short/enabled", on), self._update_estimate()))
+        s.short_fill.set_value(self.settings.value("short/fill", "black", str))
+        s.short_fill.changed.connect(lambda v: self.settings.setValue("short/fill", v))
         s.logo_corner.currentIndexChanged.connect(lambda _: self._logo_changed())
         s.logo_size.changed.connect(lambda _: self._logo_changed())
         s.logo_edge.toggled.connect(lambda _: self._logo_changed())
@@ -874,7 +882,7 @@ class MainWindow(QMainWindow):
             logo_path=self.logo_path if (s.logo_on.isChecked() and self.logo_path) else None,
             logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
             logo_opacity=s.logo_opacity.value() / 100, logo_edge=s.logo_edge.isChecked(),
-            short_format=s.short_on.isChecked(), speed=s.speed.value(),
+            short_format=s.short_on.isChecked(), short_fill=s.short_fill.value(), speed=s.speed.value(),
             caption_source=s.cap_source.value(),
         )
 
