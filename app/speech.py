@@ -50,8 +50,12 @@ def _run(model, audio, task, language, progress, cancel_event, duration):
 
 
 def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, progress=None,
-                             cancel_event=None, duration: float = 0.0):
-    """Return (source_language, original_segments, english_segments)."""
+                             cancel_event=None, duration: float = 0.0, stats: dict | None = None):
+    """Return (source_language, original_segments, english_segments).
+
+    ``stats`` (optional) receives ``language_probability`` - how sure Whisper is that
+    there is real speech in that language (low for music-only videos).
+    """
     from .ffmpeg_utils import decode_audio
 
     # decode with our ffmpeg (faster-whisper's own loader breaks with newer PyAV)
@@ -60,6 +64,8 @@ def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, p
     log("Recognising speech...")
     orig, info = _run(model, wav, "transcribe", None, progress, cancel_event, duration)
     lang = info.language
+    if stats is not None:
+        stats["language_probability"] = float(info.language_probability)
     log(f"Detected language: {lang} ({info.language_probability:.0%})")
     if lang == "en":
         return lang, orig, orig
@@ -131,6 +137,11 @@ def _google_translate(segs, lang, log):
         i += len(chunk)
         time.sleep(0.5)
     return [Segment(s.start, s.end, (r or s.text).strip()) for s, r in zip(segs, results)]
+
+
+def translate_lines(segs, lang: str, log):
+    """Translate on-screen caption text (no audio involved) with the free Google endpoint."""
+    return _google_translate(segs, lang, log)
 
 
 # ------------------------------------------------------------------ SRT
