@@ -40,7 +40,7 @@ Double-click `run.bat` (the first run installs the components, a few minutes).
 | Channel logo | your own PNG/WEBP (Channel logo card) | drawn at full resolution on every frame; a plain white/solid background is made transparent; put it in `branding/` to load it automatically |
 | Vertical Short (9:16) | built in (Vertical Short card) | 1080×1920 for Shorts/Reels/TikTok: the whole picture stays sharp in the middle with **black bars** above and below (or a blurred copy, if you pick it), captions go under the picture; saved as `… [EN Short].mp4` |
 | Playback speed | built in (Playback speed card) | 0.5× to 2×, like YouTube's speed setting: voices keep their normal pitch, burned-in and .srt captions are re-timed to match |
-| Captions written on screen | RapidOCR (free, offline) + Google Translate (free) | for videos with no narration (music + on-screen text): **Captions from → Auto** switches to the on-screen captions when there is no clear speech; **On-screen** always uses them. Watermark/channel-name text is ignored. The original sound is kept (no English voice): only the captions are replaced. Captions on a background box are erased together with the box |
+| Captions written on screen | RapidOCR (free, offline) | the original captions written on the video are **erased** (captions on a background box are erased together with the box) and never translated: English captions come only from the speech. A video with no speech gets no English captions, just the clean picture and your logo |
 | Final video | x264 CRF 16 (visually lossless) | English captions drawn at full resolution, so no blur |
 
 ## Speed

@@ -70,7 +70,6 @@ class Options:
     local_file: str = ""
     out_dir: str = ""
     cuts: list = field(default_factory=list)  # [(start, end)] seconds removed from the video
-    caption_source: str = "auto"  # "auto" | "speech" | "screen" (text already written on the video)
     speed: float = 1.0  # playback speed of the result, 0.5-2.0 (like YouTube's speed setting)
     cookies_file: str = ""
     cookies_browser: str = ""
@@ -156,15 +155,10 @@ class Pipeline:
                 src, info = self._cut(src, info, keep, work)
                 self.keep = keep
 
-        # 2. English text: from the speech, or from the captions written on screen
+        # 2. English text: only from the speech (text written on screen is erased, never translated)
         need_eng = o.burn_subs or o.soft_subs or o.dub_audio
-        read_screen = need_eng and o.caption_source in ("auto", "screen")
-        wm_found = cap_found = None
-        if read_screen:  # needed now to decide; reused below for erasing
-            wm_found, cap_found = self._find_text(src, info, "Reading on-screen text")
         eng_segs, lang, orig = [], None, []
-        stats = {}
-        if need_eng and info.has_audio and o.caption_source != "screen":
+        if need_eng and info.has_audio:
             from .speech import transcribe_and_translate
 
             wav16 = work / "speech16k.wav"
@@ -172,13 +166,12 @@ class Pipeline:
             self.progress("Recognising speech", 0)
             lang, orig, eng_segs = transcribe_and_translate(
                 wav16, o.whisper_model, o.translator, self.log,
-                lambda f: self.progress("Recognising speech", f), self.cancel, info.duration, stats)
+                lambda f: self.progress("Recognising speech", f), self.cancel, info.duration)
             self._check()
-        from_screen = False
-        if read_screen:
-            before = eng_segs
-            lang, orig, eng_segs = self._maybe_screen_text(cap_found, wm_found, info, lang, orig, eng_segs, stats)
-            from_screen = eng_segs is not before
+            if not eng_segs:
+                self.log("No speech found - no English captions or voice will be added")
+        elif need_eng:
+            self.log("The video has no sound - no English captions or voice will be added")
         if eng_segs:
             from .speech import write_srt
 
@@ -190,10 +183,7 @@ class Pipeline:
 
         # 3. English audio
         audio_path = None  # None -> keep original audio stream
-        if o.dub_audio and from_screen:
-            # the video had captions but no narration: replace the captions, keep the sound as it is
-            self.log("Captions came from the text on screen, not speech - keeping original audio")
-        elif o.dub_audio and eng_segs and lang != "en":
+        if o.dub_audio and eng_segs and lang != "en":
             from .tts import SR, synthesize_track
 
             self.progress("Generating English voice", 0)
@@ -230,10 +220,7 @@ class Pipeline:
             self.log("Audio is already English - keeping original audio")
 
         # 4. what to erase
-        if wm_found is None and cap_found is None:
-            wm_found, cap_found = self._find_text(src, info, None)
-        wm_mask = wm_found if o.remove_watermark else None
-        cap_track = cap_found if o.remove_captions else None
+        wm_mask, cap_track = self._find_text(src, info)
         self.cap_track = cap_track
         self._check()
 
@@ -291,65 +278,28 @@ class Pipeline:
         self.log(f"Finished: {final}")
         return final
 
-    def _find_text(self, src, info, label):
-        """Watermark mask and burned-in caption track (OCR) - whichever are needed.
-
-        ``label``: progress text to report under (None -> the clean-video step's own labels).
-        """
+    def _find_text(self, src, info):
+        """Watermark mask and burned-in caption track (OCR) - whichever are to be erased."""
         o = self.o
         from .masks import detect_captions, detect_watermark
 
-        need_wm = o.remove_watermark or label is not None  # also used to ignore logo text when reading
-        need_cap = o.remove_captions or label is not None
         wm_mask = cap_track = None
-        if need_wm:
-            self.progress(label or "Finding watermark", 0)
+        if o.remove_watermark:
+            self.progress("Finding watermark", 0)
             self.log("Locating watermark...")
             wm_mask = detect_watermark(src, info, regions=o.watermark_regions or None, log=self.log)
             if not wm_mask.any():
                 self.log("No static watermark found")
                 wm_mask = None
         self._check()
-        if need_cap:
-            lab = label or "Finding burned-in captions"
+        if o.remove_captions:
+            lab = "Finding burned-in captions"
             self.progress(lab, 0)
             self.log("Scanning for burned-in captions (OCR)...")
             cap_track = detect_captions(src, info, band=(o.caption_band_top, 1.0), log=self.log,
                                         progress=lambda f: self.progress(lab, f), cancel_event=self.cancel)
         self._check()
         return wm_mask, cap_track
-
-    def _maybe_screen_text(self, track, wm_mask, info, lang, orig, eng, stats):
-        """Use the on-screen captions when there is no real speech (music-only videos)
-        or when the user asked for them. Returns (lang, original_segments, english_segments)."""
-        from .masks import _CJK, screen_text_segments
-        from .speech import Segment, translate_lines
-
-        o = self.o
-        found = screen_text_segments(track, wm_mask) if track is not None else []
-        shown = sum(b - a for a, b, _ in found)
-        spoken = sum(x.end - x.start for x in orig)
-        sure = stats.get("language_probability", 0.0)
-        if o.caption_source == "auto":
-            if not found or shown < max(3.0, info.duration * 0.03):
-                return lang, orig, eng  # hardly any on-screen text: keep the speech
-            if orig and sure >= 0.7 and spoken >= shown * 0.5:
-                self.log(f"Using the speech for captions (on-screen text: {len(found)} lines)")
-                return lang, orig, eng
-            why = "no speech" if not orig else f"speech unclear ({sure:.0%} sure, {spoken:.0f}s of it)"
-            self.log(f"{why}: using the {len(found)} captions written on screen instead")
-        elif not found:
-            self.log("No captions found written on screen")
-            return lang, orig, eng
-        text_lang = "zh" if any(_CJK.search(t) for _, _, t in found) else "auto"
-        self.log(f"Detected language: {text_lang} (on-screen text, {len(found)} lines)")
-        src_segs = [Segment(a, b, t) for a, b, t in found]
-        try:
-            eng = translate_lines(src_segs, text_lang, self.log)
-        except Exception as e:  # offline: Whisper can't translate text
-            self.log(f"Could not translate the on-screen text ({e}); keeping it untranslated")
-            eng = src_segs
-        return (text_lang if text_lang != "auto" else "orig"), src_segs, eng
 
     def _speed(self) -> float:
         sp = float(self.o.speed or 1.0)

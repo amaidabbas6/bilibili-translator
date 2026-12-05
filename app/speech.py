@@ -146,11 +146,6 @@ def _google_translate(segs, lang, log):
     return [Segment(s.start, s.end, (r or s.text).strip()) for s, r in zip(segs, results)]
 
 
-def translate_lines(segs, lang: str, log):
-    """Translate on-screen caption text (no audio involved) with the free Google endpoint."""
-    return _google_translate(segs, lang, log)
-
-
 # ------------------------------------------------------------------ SRT
 def _ts(t: float) -> str:
     ms = int(round(t * 1000))

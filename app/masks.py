@@ -1,7 +1,6 @@
 ﻿"""Find what to remove: static watermarks and burned-in captions."""
 from __future__ import annotations
 
-import re
 from bisect import bisect_right
 
 import cv2
@@ -262,99 +261,3 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
     log(f"Burned-in captions found in {found}/{len(times)} samples"
         + (f" ({boxed} on a background box, erased with the box)" if boxed else ""))
     return CaptionTrack(times, masks, (H, W), texts, sample_fps)
-
-
-# ------------------------------------------------- on-screen text -> captions
-# Japanese, Chinese and Korean characters plus full-width punctuation (no spaces between them)
-_CJK = re.compile("[" + "".join(f"{chr(a)}-{chr(b)}" for a, b in (
-    (0x3000, 0x30FF), (0x3400, 0x9FFF), (0xAC00, 0xD7AF), (0xFF00, 0xFFEF))) + "]")
-
-
-def _join(parts):
-    out = ""
-    for t in parts:
-        if out and not (_CJK.search(out[-1]) and _CJK.search(t[0])):
-            out += " "
-        out += t
-    return out
-
-
-def screen_text_segments(track: CaptionTrack, wm_mask=None, min_score: float = 0.6):
-    """Turn the burned-in captions read by OCR into timed segments [(start, end, text)].
-
-    For videos with no narration (music + on-screen text). Text sitting on a watermark,
-    or shown in the same place for much of the video (channel names, logos), is skipped.
-    """
-    from collections import Counter
-    from difflib import SequenceMatcher
-
-    H, W = track.shape
-    wm = None
-    if wm_mask is not None and wm_mask.any():
-        wm = cv2.dilate(wm_mask, np.ones((15, 15), np.uint8)) > 0
-
-    def similar(a, b):
-        return SequenceMatcher(None, a, b).ratio() >= 0.6
-
-    lines_per_sample = []
-    for lines in track.texts:
-        keep = []
-        for x0, y0, x1, y1, text, score in lines or []:
-            cx, cy = int((x0 + x1) / 2), int((y0 + y1) / 2)
-            if score < min_score or (wm is not None and wm[min(cy, H - 1), min(cx, W - 1)]):
-                continue
-            keep.append((y0, x0, text, (round(cx / 80), round(cy / 40))))
-        lines_per_sample.append(keep)
-
-    # Fixed text: the same words in the same place for a long time (channel names, logos
-    # the watermark finder missed). Captions change every few seconds, so they never qualify.
-    n = len(lines_per_sample)
-    # long video: 30s+ in one place; short clip: most of the clip (a caption is up a few seconds)
-    long_time = min(max(n * 0.3, 30 * track.fps), n * 0.6)
-    by_place = {}
-    for keep in lines_per_sample:
-        for _, _, text, place in keep:
-            by_place.setdefault(place, []).append(text)
-    fixed = {}
-    for place, texts in by_place.items():
-        if len(texts) <= long_time:
-            continue
-        common = Counter(texts).most_common(1)[0][0]
-        if sum(similar(t, common) for t in texts) > long_time:
-            fixed[place] = common
-
-    def is_fixed(text, place):
-        px, py = place
-        return any(abs(px - fx) <= 1 and abs(py - fy) <= 1 and similar(text, c) for (fx, fy), c in fixed.items())
-
-    per_sample = []
-    for keep in lines_per_sample:
-        keep = sorted((y, x, t) for y, x, t, place in keep if not is_fixed(t, place))
-        per_sample.append(_join([t for _, _, t in keep]) if keep else "")
-
-    segs, cur, gap = [], None, 0
-    step = 1.0 / track.fps
-    for i, text in enumerate(per_sample):
-        if cur is not None and text and similar(text, cur["variants"][-1]):
-            cur["variants"].append(text)
-            cur["end"] = track.times[i] + step
-            gap = 0
-            continue
-        if cur is not None and not text and gap < 1:  # one missed read: OCR flicker
-            gap += 1
-            continue
-        if cur is not None:
-            segs.append(cur)
-            cur = None
-        gap = 0
-        if text:
-            cur = {"start": track.times[i], "end": track.times[i] + step, "variants": [text]}
-    if cur is not None:
-        segs.append(cur)
-    out = []
-    for c in segs:
-        if len(c["variants"]) < 2:
-            continue  # a single read: a passing sign or a misread
-        best = max(Counter(c["variants"]).items(), key=lambda kv: (kv[1], len(kv[0])))[0]
-        out.append((c["start"], c["end"], best))
-    return out

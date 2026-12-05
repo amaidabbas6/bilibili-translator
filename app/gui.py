@@ -243,16 +243,6 @@ class SetupPage(QWidget):
         self.translator = Segmented([("Google · free", "google"), ("Offline", "whisper")], compact=True)
         self.translator.setFixedWidth(220)
         l2.addWidget(inset_row("Translator", self.translator))
-        self.cap_source = Segmented([("Auto", "auto"), ("Speech", "speech"), ("On-screen", "screen")],
-                                    current="auto", compact=True)
-        self.cap_source.setFixedWidth(220)
-        self.cap_source.setAccessibleName("English captions from")
-        self.cap_source.setToolTip(
-            "Where the English captions come from:\n"
-            "Auto: the speech, or the captions written on screen when there is no clear speech (music-only videos).\n"
-            "Speech: always what is said.\n"
-            "On-screen: always the original captions written on the video (needs internet to translate).")
-        l2.addWidget(inset_row("Captions from", self.cap_source))
         sl.addWidget(c2)
 
         c3, l3 = card()
@@ -756,7 +746,7 @@ class MainWindow(QMainWindow):
             w.toggled.connect(self._update_estimate)
         s.wm_on.toggled.connect(s.engine.setEnabled)
         s.dub_on.toggled.connect(lambda on: (s.voice.setEnabled(on), s.btn_sample.setEnabled(on), s.music.setEnabled(on)))
-        for seg in (s.engine, s.accuracy, s.translator, s.cap_source):
+        for seg in (s.engine, s.accuracy, s.translator):
             seg.changed.connect(lambda _: self._update_estimate())
         s.btn_mark.clicked.connect(self.on_mark_start)
         s.btn_cut.clicked.connect(self.on_cut)
@@ -883,7 +873,6 @@ class MainWindow(QMainWindow):
             logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
             logo_opacity=s.logo_opacity.value() / 100, logo_edge=s.logo_edge.isChecked(),
             short_format=s.short_on.isChecked(), short_fill=s.short_fill.value(), speed=s.speed.value(),
-            caption_source=s.cap_source.value(),
         )
 
     def _estimate(self, o: Options) -> dict:
