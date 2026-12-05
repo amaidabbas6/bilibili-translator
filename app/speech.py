@@ -46,6 +46,23 @@ _STOCK = {"you", "thank you", "thanks", "thank you very much", "bye", "bye bye",
           "oh", "the end", "谢谢", "謝謝", "谢谢大家", "ありがとうございました", "감사합니다"}
 
 
+# Languages Whisper "hears" in music, humming and noise (rare in real videos). When it picks
+# one of these without being very sure, there is no real speech to caption.
+_MUSIC_LANGS = {"nn", "haw", "la", "ln", "jw", "su", "sn", "yo", "br", "mi", "ba", "tt", "bo",
+                "lb", "fo", "sa", "oc", "mt", "tk", "ht", "sd", "ps", "my", "si", "lo"}
+
+
+def speech_is_clear(lang: str, probability: float) -> bool:
+    """False when Whisper can't tell which language it hears: music, humming, singing, noise.
+
+    Real speech gives a confident language (Chinese speech: usually 90%+). On music Whisper
+    guesses (e.g. Norwegian Nynorsk at 44%) and then invents lines in another language.
+    """
+    if probability < 0.5:
+        return False
+    return not (lang in _MUSIC_LANGS and probability < 0.9)
+
+
 def _plain(text: str) -> str:
     import re
 
@@ -72,12 +89,21 @@ def _voice_activity(voice, mix, sr: int = 16000, hop: int = 320):
     return (v > 0.005) & (v > 0.3 * m)  # -46 dBFS, and at least about a third of the sound
 
 
-def _run(model, audio, task, language, progress, cancel_event, duration, voiced=None, log=None):
+def _run(model, audio, task, language, progress, cancel_event, duration, voiced=None, log=None,
+         strict=None):
+    """``strict``: check every line harder (Whisper was only fairly sure of the language).
+    None -> decide from the language Whisper detects. Returns ([], info) when there is
+    no clear speech at all."""
     segs, info = model.transcribe(
         audio, task=task, language=language, vad_filter=True, beam_size=5,
         condition_on_previous_text=False, word_timestamps=True,
         hallucination_silence_threshold=2.0,  # skip invented text in long quiet parts
     )
+    if language is None:
+        if not speech_is_clear(info.language, info.language_probability):
+            return [], info  # nothing is decoded: whatever Whisper wrote would be invented
+        if strict is None:
+            strict = info.language_probability < 0.8
     out, dropped = [], {}
     for s in segs:
         if cancel_event is not None and cancel_event.is_set():
@@ -88,7 +114,7 @@ def _run(model, audio, task, language, progress, cancel_event, duration, voiced=
             words = [w for w in (s.words or []) if w.word.strip()]
             start = float(words[0].start) if words else float(s.start)
             end = float(words[-1].end) if words else float(s.end)
-            why = _invented(s, t, words, start, end, voiced)
+            why = _invented(s, t, words, start, end, voiced, bool(strict))
             if why:
                 dropped[why] = dropped.get(why, 0) + 1
             else:
@@ -101,7 +127,7 @@ def _run(model, audio, task, language, progress, cancel_event, duration, voiced=
     return out, info
 
 
-def _invented(s, text, words, start, end, voiced):
+def _invented(s, text, words, start, end, voiced, strict=False):
     """Why this caption is not real speech, or "" when it is."""
     plain = _plain(text)
     if not any(ch.isalnum() for ch in plain):
@@ -111,8 +137,11 @@ def _invented(s, text, words, start, end, voiced):
         return "repeating"  # Whisper stuck in a loop
     if s.avg_logprob < -1.0 or sure < 0.4:
         return "unsure"
+    # no_speech_prob is given per 30 s of audio, not per line: real speech can score 0.6
     if s.no_speech_prob > 0.6 and s.avg_logprob < -0.5:
         return "with no speech"
+    if strict and (s.avg_logprob < -0.5 or sure < 0.7):
+        return "unsure"
     if any(p in text.lower() for p in _INVENTED):
         return "stock phrases"
     if plain in _STOCK and (sure < 0.75 or s.no_speech_prob > 0.3):
@@ -147,10 +176,14 @@ def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, p
     model = _load_model(model_size, log)
     log("Recognising speech...")
     orig, info = _run(model, audio, "transcribe", None, progress, cancel_event, duration, voiced, log)
-    lang = info.language
+    lang, sure = info.language, float(info.language_probability)
     if stats is not None:
-        stats["language_probability"] = float(info.language_probability)
-    log(f"Detected language: {lang} ({info.language_probability:.0%})")
+        stats["language_probability"] = sure
+    log(f"Detected language: {lang} ({sure:.0%})")
+    if not speech_is_clear(lang, sure):
+        log(f"No clear speech: Whisper could not tell the language ({lang}, only {sure:.0%} sure) - "
+            "this is music, humming or noise, so no captions are made")
+        return lang, [], []
     if not orig:
         return lang, orig, []
     if lang == "en":
@@ -164,7 +197,8 @@ def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, p
             log(f"Google translate failed ({e}); using offline Whisper translation")
 
     log("Translating speech to English with Whisper (offline)...")
-    eng, _ = _run(model, audio, "translate", lang, progress, cancel_event, duration, voiced, log)
+    eng, _ = _run(model, audio, "translate", lang, progress, cancel_event, duration, voiced, log,
+                  strict=sure < 0.8)
     return lang, orig, eng
 
 
