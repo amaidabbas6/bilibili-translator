@@ -117,6 +117,8 @@ class Pipeline:
         self.cap_track = None
         self.source = None
         self.keep = None  # kept (start, end) ranges of the original when parts were cut
+        self.partial = None  # the video being rendered: playable while it grows (watch_so_far)
+        self._snaps = 0
 
     def _check(self):
         while self.pause is not None and self.pause.is_set() and not self.cancel.is_set():
@@ -255,7 +257,8 @@ class Pipeline:
             self.log(f"Adding logo: {Path(o.logo_path).name} ({o.logo_corner})")
         if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo or canvas or self._speed() != 1.0:
             video_only = work / "video_clean.mp4"
-            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only, logo, canvas)
+            sound = audio_path or (src if info.has_audio else None)
+            self._process_frames(src, info, wm_mask, cap_track, renderer, video_only, logo, canvas, sound)
         else:
             video_only = src
 
@@ -355,22 +358,50 @@ class Pipeline:
         return dst, new
 
     # --------------------------------------------------------- frame loop
-    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst, logo=None, canvas=None):
+    def watch_so_far(self) -> Path | None:
+        """Copy what has been rendered so far into a normal video file anyone can play.
+
+        The video is written in small self-contained pieces (2 s each), so the part already
+        written plays fine while the rest is still being made. Safe to call from another thread.
+        """
+        part = self.partial
+        if part is None or not part.exists() or part.stat().st_size < 50_000:
+            return None
+        self._snaps += 1
+        dst = part.with_name(f"watch_so_far_{self._snaps}.mp4")
+        for old in part.parent.glob("watch_so_far_*.mp4"):
+            try:
+                old.unlink()  # a player may still have the last one open: then it stays
+            except OSError:
+                pass
+        # the last piece may be half-written: ffmpeg stops there and reports an error
+        ff.run(["-i", str(part), "-map", "0", "-c", "copy", "-shortest", "-movflags", "+faststart", str(dst)],
+               check=False)
+        return dst if dst.exists() and dst.stat().st_size > 10_000 else None
+
+    def _process_frames(self, src, info, wm_mask, cap_track, renderer, dst, logo=None, canvas=None, sound=None):
         from .inpaint import Inpainter, TemporalCache
 
         o = self.o
         inp = Inpainter(o.inpaint_engine, self.log) if (wm_mask is not None or cap_track) else None
         cache = TemporalCache()
-        enc = ff.popen(
-            ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{canvas.W}x{canvas.H}" if canvas else f"{info.width}x{info.height}",
-             "-r", f"{info.fps:.6f}", "-i", "pipe:0",
-             "-c:v", "libx264", "-crf", str(o.crf), "-preset", "medium",
-             "-pix_fmt", "yuv420p", "-an", str(dst)],
-            stdin=subprocess.PIPE,
-        )
+        speed = self._speed()
+        # Sound goes in too, and the file is written in 2-second pieces (a keyframe each):
+        # that way the part already rendered can be watched, with sound, before the end.
+        args = ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{canvas.W}x{canvas.H}" if canvas else f"{info.width}x{info.height}",
+                "-r", f"{info.fps:.6f}", "-i", "pipe:0"]
+        if sound is not None:
+            args += ["-i", str(sound), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"]
+            if speed != 1.0:
+                args += ["-af", atempo(speed)]
+        args += ["-c:v", "libx264", "-crf", str(o.crf), "-preset", "medium", "-pix_fmt", "yuv420p",
+                 "-g", str(max(1, round(info.fps * 2))),
+                 "-movflags", "frag_keyframe+empty_moov+default_base_moof", str(dst)]
+        dst.unlink(missing_ok=True)
+        self.partial = dst
+        enc = ff.popen(args, stdin=subprocess.PIPE)
         self.log("Rendering clean video (sharp AI fill, no blur)...")
         total = max(1, info.frames)
-        speed = self._speed()
         k = 0  # output frame number; output frame k shows source frame floor(k * speed)
         t0 = time.time()
         try:

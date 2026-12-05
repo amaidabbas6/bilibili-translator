@@ -428,8 +428,14 @@ class ProcessingPage(QWidget):
         self.render_bar.setTextVisible(False)
         self.render_bar.setMaximumHeight(6)
         self.render_label = label("", "muted")
+        self.btn_watch = QPushButton("Watch so far")
+        self.btn_watch.setIcon(T.icon("play", T.ACCENT, 14))
+        self.btn_watch.setToolTip("Play the part of the translated video that is already rendered")
+        self.btn_watch.setAccessibleName("Watch the part rendered so far")
+        self.btn_watch.setEnabled(False)
         brow.addWidget(self.render_bar, 1)
         brow.addWidget(self.render_label)
+        brow.addWidget(self.btn_watch)
         pl.addLayout(brow)
         body.addWidget(pc, 1)
 
@@ -513,7 +519,7 @@ class ProcessingPage(QWidget):
         self.btn_details.setIcon(T.icon("chevron_up" if show else "chevron_down", T.MUTED, 14))
 
     def set_finished(self, done: bool):
-        for b in (self.btn_pause, self.btn_cancel):
+        for b in (self.btn_pause, self.btn_cancel, self.btn_watch):
             b.setVisible(not done)
         for b in (self.btn_open_video, self.btn_show, self.btn_again):
             b.setVisible(done)
@@ -768,6 +774,7 @@ class MainWindow(QMainWindow):
         p.view.changed.connect(p.preview.set_mode)
         p.btn_cancel.clicked.connect(self.on_cancel)
         p.btn_pause.clicked.connect(self.on_pause)
+        p.btn_watch.clicked.connect(self.on_watch_so_far)
         p.btn_open_video.clicked.connect(lambda: self.result_path and os.startfile(str(self.result_path)))
         p.btn_show.clicked.connect(self.on_show_in_folder)
         p.btn_again.clicked.connect(self.on_again)
@@ -1180,6 +1187,7 @@ class MainWindow(QMainWindow):
         p.bar.setValue(0)
         p.render_bar.setValue(0)
         p.render_label.setText("")
+        p.btn_watch.setEnabled(False)
         p.btn_pause.setText("Pause")
         p.set_finished(False)
         self._stage_state = {k: "pending" for k, _ in STAGES}
@@ -1266,6 +1274,7 @@ class MainWindow(QMainWindow):
                     self._render_eta = int(m.group(1)) * 60 + int(m.group(2))
                 self.proc.steps["clean"].detail.setText(f"{int(f * 100)}%")
                 self.proc.render_bar.setValue(int(f * 1000))
+                self.proc.btn_watch.setEnabled(f >= 0.01)
                 if self.info:
                     self.proc.render_label.setText(f"{fmt_time(self.info.duration * f)} / {fmt_time(self.info.duration)} rendered")
             else:
@@ -1333,6 +1342,24 @@ class MainWindow(QMainWindow):
         if msg != "Cancelled":
             p.last_line.setText(msg[:300])
             QMessageBox.warning(self, "Something went wrong", msg[:1500])
+
+    def on_watch_so_far(self):
+        """Open the part of the video rendered so far in the video player."""
+        p = self.proc
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            pipe = getattr(self, "_pipe", None)
+            path = pipe.watch_so_far() if pipe else None
+        except Exception as e:  # never let a preview stop the real job
+            path = None
+            p.log.appendPlainText(f"Could not prepare the part rendered so far: {e}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        if path is None:
+            p.last_line.setText("Not enough is rendered yet to watch - try again in a few seconds")
+            return
+        p.last_line.setText(f"Opened the first {p.render_label.text().split(' / ')[0]} of the translated video")
+        os.startfile(str(path))
 
     def on_cancel(self):
         self.pause_event.clear()
