@@ -887,9 +887,9 @@ class MainWindow(QMainWindow):
         lines = dur / 4
         est = {"download": 0 if o.local_file else dur * 0.15}
         speechy = o.burn_subs or o.soft_subs or o.dub_audio
-        est["speech"] = dur * {"base": 0.15, "small": 0.4, "medium": 1.1}[o.whisper_model] + 10 if speechy else 0
+        est["speech"] = dur * {"base": 0.15, "small": 0.4, "medium": 1.1}[o.whisper_model] + 10 + dur * 3.0 if speechy else 0  # + voice/music split
         est["translate"] = (3 + lines * 0.05 if o.translator == "google" else dur * 0.3) if speechy else 0
-        est["voice"] = (lines * 1.2 + (dur * 3.0 if o.original_volume > 0 else 0)) if o.dub_audio else 0
+        est["voice"] = lines * 1.2 if o.dub_audio else 0  # the music was split off before recognising speech
         areas = (1 if o.remove_watermark else 0) + (0.7 if o.remove_captions else 0)
         per = {"migan": 1.4, "lama": 11.0, "opencv": 0.03}[o.inpaint_engine]
         rendering = areas > 0 or o.burn_subs or bool(o.logo_path) or o.short_format or o.speed != 1.0
@@ -1248,7 +1248,7 @@ class MainWindow(QMainWindow):
         key = None
         if stage.startswith("Downloading"):
             key = "download"
-        elif stage.startswith(("Recognising", "Reading")):
+        elif stage.startswith(("Separating", "Recognising")):
             key = "speech" if self._stage_state["speech"] != "done" else "translate"
         elif stage.startswith("Generating English voice"):
             key = "voice"

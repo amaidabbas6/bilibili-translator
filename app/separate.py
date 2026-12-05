@@ -59,6 +59,11 @@ def _istft(s: np.ndarray) -> np.ndarray:
 
 def remove_vocals(mix: np.ndarray, log=print, progress=None, cancel_event=None) -> np.ndarray:
     """mix: float32 [n, 2] at 44.1 kHz. Returns the same audio without the voice."""
+    return split_vocals(mix, log, progress, cancel_event)[1]
+
+
+def split_vocals(mix: np.ndarray, log=print, progress=None, cancel_event=None):
+    """mix: float32 [n, 2] at 44.1 kHz. Returns (voice, everything else), both [n, 2]."""
     import onnxruntime as ort
 
     so = ort.SessionOptions()
@@ -82,4 +87,4 @@ def remove_vocals(mix: np.ndarray, log=print, progress=None, cancel_event=None) 
     voc = np.concatenate(vocals, 1)[:, :n] * COMPENSATE
     if voc.shape[1] < n:
         voc = np.pad(voc, ((0, 0), (0, n - voc.shape[1])))
-    return (x - voc).T
+    return voc.T, (x - voc).T

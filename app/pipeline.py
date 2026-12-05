@@ -163,10 +163,12 @@ class Pipeline:
 
             wav16 = work / "speech16k.wav"
             ff.run(["-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(wav16)])
+            voice = self._split_voice(src, work)  # Whisper hears only the voice, not the music
             self.progress("Recognising speech", 0)
             lang, orig, eng_segs = transcribe_and_translate(
                 wav16, o.whisper_model, o.translator, self.log,
-                lambda f: self.progress("Recognising speech", f), self.cancel, info.duration)
+                lambda f: self.progress("Recognising speech", f), self.cancel, info.duration,
+                voice=voice)
             self._check()
             if not eng_segs:
                 self.log("No speech found - no English captions or voice will be added")
@@ -197,15 +199,16 @@ class Pipeline:
             mix = np.zeros((n, 2), np.float32)
             if keep_music:
                 # keep the music/ambience but not the original speaker's voice
-                from .separate import SR as SEP_SR, remove_vocals
-
-                self.log("Removing the original voice from the soundtrack (keeps the music)...")
-                music = remove_vocals(ff.decode_audio(src, SEP_SR, 2), self.log,
-                                      lambda f: self.progress("Generating English voice", share + (1 - share) * f),
-                                      self.cancel)
-                self._check()
                 music_wav = work / "music.wav"
-                ff.write_wav(music_wav, music, SEP_SR)
+                if not music_wav.exists():  # made with the voice before recognising speech
+                    from .separate import SR as SEP_SR, remove_vocals
+
+                    self.log("Removing the original voice from the soundtrack (keeps the music)...")
+                    music = remove_vocals(ff.decode_audio(src, SEP_SR, 2), self.log,
+                                          lambda f: self.progress("Generating English voice", share + (1 - share) * f),
+                                          self.cancel)
+                    self._check()
+                    ff.write_wav(music_wav, music, SEP_SR)
                 orig_audio = ff.decode_audio(music_wav, SR, 2)
                 if len(orig_audio) > n:
                     mix = np.zeros((len(orig_audio), 2), np.float32)
@@ -277,6 +280,30 @@ class Pipeline:
         self.progress("Done", 1)
         self.log(f"Finished: {final}")
         return final
+
+    def _split_voice(self, src, work):
+        """Separate the voice from the music: voice.wav for Whisper, music.wav for the dub.
+
+        Whisper invents text when it hears only music; on the voice alone it has nothing to
+        invent from. Returns None (Whisper then hears the whole soundtrack) if this fails.
+        """
+        from .separate import SR as SEP_SR, split_vocals
+
+        for f in ("voice.wav", "music.wav"):
+            (work / f).unlink(missing_ok=True)  # from an earlier run of a different cut
+        self.progress("Separating voice from music", 0)
+        self.log("Separating the voice from the music...")
+        try:
+            voice, music = split_vocals(ff.decode_audio(src, SEP_SR, 2), self.log,
+                                        lambda f: self.progress("Separating voice from music", f), self.cancel)
+        except Exception as e:  # e.g. offline on the first run: the model can't be downloaded
+            self._check()
+            self.log(f"Could not separate the voice ({e}); recognising speech from the whole soundtrack")
+            return None
+        self._check()
+        ff.write_wav(work / "music.wav", music, SEP_SR)
+        ff.write_wav(work / "voice.wav", voice, SEP_SR)
+        return work / "voice.wav"
 
     def _find_text(self, src, info):
         """Watermark mask and burned-in caption track (OCR) - whichever are to be erased."""
