@@ -505,8 +505,16 @@ class ProcessingPage(QWidget):
         sw = QWidget()
         sw.setObjectName("transparent")
         sw.setLayout(side)
+        # In a scroll area: with Details open the column is taller than a short window, and
+        # squeezed into it the step rows were drawn on top of each other. Now it scrolls.
+        side_scroll = QScrollArea()
+        side_scroll.setWidget(sw)
+        side_scroll.setWidgetResizable(True)
         sw.setFixedWidth(400)
-        body.addWidget(sw)
+        side_scroll.setFixedWidth(416)  # the 400 px column + the theme's 10 px scroll bar and its margins
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body.addWidget(side_scroll)
+        self.side_scroll = side_scroll
         self.btn_details.clicked.connect(self.toggle_details)
         self.set_finished(False)
 
@@ -515,6 +523,8 @@ class ProcessingPage(QWidget):
         self.log.setVisible(show)
         self.last_line.setVisible(not show)
         self.btn_details.setIcon(T.icon("chevron_up" if show else "chevron_down", T.MUTED, 14))
+        if show:  # bring the opened log into view (the column may need to scroll for it)
+            QTimer.singleShot(0, lambda: self.side_scroll.ensureWidgetVisible(self.log, 0, 16))
 
     def set_finished(self, done: bool):
         for b in (self.btn_pause, self.btn_cancel, self.btn_watch):
