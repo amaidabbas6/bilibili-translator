@@ -64,6 +64,12 @@ def to_source_time(t: float, keep) -> float:
     return keep[-1][1] if keep else t
 
 
+# Captions are always looked for at least from here down. The caption area can be moved up
+# (captions placed higher) but never below this: a line dragged under the captions made the
+# app skip them, and the original captions stayed on the video.
+CAPTION_BAND_LOWEST = 0.62
+
+
 @dataclass
 class Options:
     url: str = ""
@@ -324,10 +330,11 @@ class Pipeline:
         self._check()
         if o.remove_captions:
             lab = "Finding burned-in captions"
-            self.log(f"Looking for the original captions from {o.caption_band_top:.0%} of the picture height down")
+            top = min(o.caption_band_top, CAPTION_BAND_LOWEST)
+            self.log(f"Looking for the original captions from {top:.0%} of the picture height down")
             self.progress(lab, 0)
             self.log("Scanning for burned-in captions (OCR)...")
-            cap_track = detect_captions(src, info, band=(o.caption_band_top, 1.0), log=self.log,
+            cap_track = detect_captions(src, info, band=(top, 1.0), log=self.log,
                                         progress=lambda f: self.progress(lab, f), cancel_event=self.cancel)
         self._check()
         return wm_mask, cap_track

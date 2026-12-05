@@ -467,7 +467,8 @@ class Preview(QWidget):
         if self._drag[0] == "split":
             self.split = min(1.0, max(0.0, (pos.x() - ox) / dw))
         elif self._drag[0] == "band":
-            self.caption_top = min(0.95, max(0.2, (pos.y() - oy) / dh))
+            # up only: below the default the line would hide captions from the search
+            self.caption_top = min(0.62, max(0.2, (pos.y() - oy) / dh))
             self.band_changed.emit(self.caption_top)
         else:
             self._drag = ("box", self._drag[1], pos)
