@@ -78,7 +78,7 @@ class Options:
     watermark_regions: list = field(default_factory=list)  # [(x, y, w, h)] in video pixels
     inpaint_engine: str = "migan"  # "migan" (sharp AI fill) | "lama" (best, slow) | "opencv" (fast)
     # burned-in (original language) captions
-    remove_captions: bool = True
+    remove_captions: bool = True  # the original captions written on the video are always erased
     caption_band_top: float = 0.62  # captions searched from this height ratio to the bottom
     # English captions + audio
     burn_subs: bool = True
@@ -324,6 +324,7 @@ class Pipeline:
         self._check()
         if o.remove_captions:
             lab = "Finding burned-in captions"
+            self.log(f"Looking for the original captions from {o.caption_band_top:.0%} of the picture height down")
             self.progress(lab, 0)
             self.log("Scanning for burned-in captions (OCR)...")
             cap_track = detect_captions(src, info, band=(o.caption_band_top, 1.0), log=self.log,

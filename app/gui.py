@@ -234,10 +234,8 @@ class SetupPage(QWidget):
         c2, l2 = card()
         h, self.cap_sub = card_header("captions", T.ACCENT, "English captions", "Any language → English")
         l2.addLayout(h)
-        self.rmcap_on = Toggle(True, "Erase original captions")
         self.burn_on = Toggle(True, "Burn English captions into video")
         self.soft_on = Toggle(True, "Add subtitle track and .srt file")
-        l2.addLayout(setting_row("Erase original captions", self.rmcap_on))
         l2.addLayout(setting_row("Burn English captions into video", self.burn_on))
         l2.addLayout(setting_row("Add subtitle track + .srt file", self.soft_on))
         self.translator = Segmented([("Google · free", "google"), ("Offline", "whisper")], compact=True)
@@ -748,7 +746,7 @@ class MainWindow(QMainWindow):
         s.btn_sample.clicked.connect(self.on_sample)
         s.music.valueChanged.connect(lambda v: s.music_val.setText(f"{v}%"))
         s.cta.clicked.connect(self.on_start)
-        for w in (s.wm_on, s.rmcap_on, s.burn_on, s.soft_on, s.dub_on):
+        for w in (s.wm_on, s.burn_on, s.soft_on, s.dub_on):
             w.toggled.connect(self._update_estimate)
         s.wm_on.toggled.connect(s.engine.setEnabled)
         s.dub_on.toggled.connect(lambda on: (s.voice.setEnabled(on), s.btn_sample.setEnabled(on), s.music.setEnabled(on)))
@@ -870,7 +868,7 @@ class MainWindow(QMainWindow):
             cuts=list(self.cuts) if self.video_path else [],
             cookies_file=self.cookies_file, cookies_browser=self.cookies_browser,
             remove_watermark=s.wm_on.isChecked(), watermark_regions=list(s.preview.regions),
-            inpaint_engine=s.engine.value(), remove_captions=s.rmcap_on.isChecked(),
+            inpaint_engine=s.engine.value(), remove_captions=True,  # always: never keep the original captions
             caption_band_top=s.preview.caption_top, burn_subs=s.burn_on.isChecked(),
             soft_subs=s.soft_on.isChecked(), dub_audio=s.dub_on.isChecked(),
             whisper_model=s.accuracy.value(), translator=s.translator.value(),
