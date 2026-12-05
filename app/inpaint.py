@@ -7,8 +7,11 @@ continues the background, and we only paste back the masked pixels, so the rest
 of the frame stays bit-identical to the original.
 
 Extra tricks to keep the result sharp and stable in video:
-* inpaint only a small crop around the mask (LaMa works at 512x512, so a crop
-  keeps the full pixel resolution instead of shrinking the whole frame);
+* fill in square windows of at most 512 px (the models' working size) at full
+  resolution: a bigger crop would be shrunk for the model and stretched back,
+  which blurs the fill; neighbouring windows overlap and cross-fade, so no seam;
+* the fine detail of the picture around the hole (texture, grain) is mirrored
+  into the fill, which models draw smoother than a real video frame;
 * the mask is tight (follows the logo/text strokes) so less is invented;
 * a temporal cache re-uses the previous frame's fill while the background around
   the hole has not changed, which removes flicker and saves a lot of time.
@@ -107,19 +110,10 @@ class Inpainter:
 
     # --------------------------------------------------------------- regions
     @staticmethod
-    def _crop_rects(mask: np.ndarray, square: bool = True):
-        """Crops (x0, y0, w, h, mask_part) covering every mask area with context.
-
-        ``square`` tiles areas into squares (LaMa needs ~square input); otherwise one
-        rectangle per area is returned.
-        """
-        H, W = mask.shape
+    def _areas(mask: np.ndarray, gap: int = 24):
+        """Bounding boxes [x, y, w, h] of the mask, with nearby pieces (letters of one line) merged."""
         n, _, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), 8)
-        boxes = [stats[i, :4] for i in range(1, n) if stats[i, 4] > 0]
-        if not boxes:
-            return []
-        # merge nearby boxes (letters of one word / one subtitle line)
-        boxes = [list(map(int, b)) for b in boxes]
+        boxes = [list(map(int, stats[i, :4])) for i in range(1, n) if stats[i, 4] > 0]
         merged = True
         while merged:
             merged = False
@@ -129,7 +123,6 @@ class Inpainter:
                 i = 0
                 while i < len(boxes):
                     bx, by, bw, bh = boxes[i]
-                    gap = 24
                     if bx <= x + w + gap and x <= bx + bw + gap and by <= y + h + gap and y <= by + bh + gap:
                         nx, ny = min(x, bx), min(y, by)
                         w, h = max(x + w, bx + bw) - nx, max(y + h, by + bh) - ny
@@ -140,30 +133,31 @@ class Inpainter:
                         i += 1
                 out.append([x, y, w, h])
             boxes = out
-        rects = []
-        for x, y, w, h in boxes:
-            if not square:
-                # One crop per area (1 model call). MI-GAN resizes its input to 512x512, so a
-                # thin strip around a caption line would be squashed and fill as pale stripes:
-                # give it tall context above/below so the crop is close to square.
-                cw = min(W, w + 2 * max(h, 32))
-                ch = min(H, max(h + 64, int(w * 0.8)))
-                x0 = int(np.clip(x + w // 2 - cw // 2, 0, W - cw))
-                y0 = int(np.clip(y + h // 2 - ch // 2, 0, H - ch))
-                rects.append((x0, y0, cw, ch, None))
-                continue
-            side = int(min(max(h * 3, 192, min(w, h * 6)), H, W))
-            core = max(1, int(side * 0.6))  # mask part handled per tile
-            xs = list(range(x, x + w, core)) or [x]
-            ys = list(range(y, y + h, core)) or [y]
-            for ty in ys:
-                for tx in xs:
-                    cw, ch = min(core, x + w - tx), min(core, y + h - ty)
-                    cx, cy = tx + cw // 2, ty + ch // 2
-                    x0 = int(np.clip(cx - side // 2, 0, W - side))
-                    y0 = int(np.clip(cy - side // 2, 0, H - side))
-                    rects.append((x0, y0, side, side, (tx, ty, cw, ch)))
-        return rects
+        return boxes
+
+    @classmethod
+    def _windows(cls, mask: np.ndarray):
+        """Square model windows (x0, y0, side, core) at full resolution, never bigger than
+        the model's 512 px: a bigger crop would be shrunk for the model and stretched back,
+        which is what made the fill look blurred. ``core`` = (x, y, w, h), the part of the
+        hole this window is responsible for; the rest of the window is real picture or
+        already filled hole, used as context. ``fade`` = (left, top) px by which the core
+        reaches back over the previous window's fill, to cross-fade the two fills."""
+        H, W = mask.shape
+        out = []
+        for x, y, w, h in cls._areas(mask):
+            side = int(min(LAMA_SIZE, H, W, max(192, h * 3, min(w, h * 6) + 2 * max(h, 32))))
+            ctx = min(max(h // 2, 32), 64, side // 4)  # picture kept left/right of a core (above/below: the square)
+            core = max(16, side - 2 * ctx)
+            fade = min(32, ctx // 2, core // 4)
+            for cy in range(y, y + h, core):
+                for cx in range(x, x + w, core):
+                    cw, ch = min(core, x + w - cx), min(core, y + h - cy)
+                    fl, ft = (fade if cx > x else 0), (fade if cy > y else 0)
+                    x0 = int(np.clip(cx + cw // 2 - side // 2, 0, W - side))
+                    y0 = int(np.clip(cy + ch // 2 - side // 2, 0, H - side))
+                    out.append((x0, y0, side, (cx - fl, cy - ft, cw + fl, ch + ft), (fl, ft)))
+        return out
 
     # ------------------------------------------------------------------ main
     def inpaint(self, frame: np.ndarray, mask: np.ndarray, cache: TemporalCache | None = None) -> np.ndarray:
@@ -174,23 +168,24 @@ class Inpainter:
         if self.engine not in MODELS:
             return cv2.inpaint(out, (mask > 0).astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
 
-        for x0, y0, cw, ch, part in self._crop_rects(mask, square=self.engine == "lama"):
-            if part is None:
-                # every hole inside the crop: the model must never see half-erased text
-                sub_mask = np.ascontiguousarray(mask[y0:y0 + ch, x0:x0 + cw])
-                tx, ty = x0, y0
-            else:
-                tx, ty, tw, th = part
-                sub_mask = np.zeros((ch, cw), np.uint8)
-                sub_mask[ty - y0:ty - y0 + th, tx - x0:tx - x0 + tw] = mask[ty:ty + th, tx:tx + tw]
-            if not sub_mask.any():
+        hole_all = (mask > 0).astype(np.uint8) * 255
+        left = hole_all.copy()  # hole pixels not filled yet
+        for x0, y0, side, (cx, cy, cw, ch), (fl, ft) in self._windows(mask):
+            sl = np.s_[y0:y0 + side, x0:x0 + side]
+            core = np.zeros((side, side), np.uint8)
+            core[cy - y0:cy - y0 + ch, cx - x0:cx - x0 + cw] = 255
+            # every unfilled hole pixel in the window is filled (the model never sees half-erased
+            # text), plus the strip shared with the previous window, which is filled again and
+            # cross-faded so the two fills meet without a visible line
+            sub_mask = np.ascontiguousarray(left[sl] | (hole_all[sl] & core))
+            if not (sub_mask & core).any():
                 continue
-            crop = out[y0:y0 + ch, x0:x0 + cw]
+            crop = out[sl]
 
             # context ring = pixels just outside the hole; if unchanged, reuse the old fill
             ring_mask = cv2.dilate(sub_mask, np.ones((15, 15), np.uint8)) & ~cv2.dilate(sub_mask, np.ones((5, 5), np.uint8))
             ring = crop[ring_mask > 0].astype(np.int16)
-            key = (x0, y0, cw, ch, tx, ty)
+            key = (x0, y0, side, cx, cy)
             sig = hash(sub_mask.tobytes())
             patch = None
             if cache is not None:
@@ -203,10 +198,73 @@ class Inpainter:
                 if cache is not None:
                     cache.entries[key] = _CacheEntry(ring, sig, patch)
 
-            # feathered paste: only the hole (+4px) changes, edges blend seamlessly
-            alpha = cv2.dilate(sub_mask, np.ones((9, 9), np.uint8)).astype(np.float32) / 255.0
-            alpha = cv2.GaussianBlur(alpha, (9, 9), 0)
-            alpha = np.maximum(alpha, (sub_mask > 0).astype(np.float32))[..., None]
-            blended = crop.astype(np.float32) * (1 - alpha) + patch.astype(np.float32) * alpha
-            out[y0:y0 + ch, x0:x0 + cw] = blended.astype(np.uint8)
+            # paste this window's part of the hole: ramps over the shared strips, and a 1 px
+            # feather on the hole's outer edge - nothing is blurred
+            mine = sub_mask & core
+            ramp = np.ones((side, side), np.float32)
+            if fl:
+                ramp[:, cx - x0:cx - x0 + fl] *= (np.arange(1, fl + 1, dtype=np.float32) / (fl + 1))[None, :]
+            if ft:
+                ramp[cy - y0:cy - y0 + ft, :] *= (np.arange(1, ft + 1, dtype=np.float32) / (ft + 1))[:, None]
+            edge = cv2.GaussianBlur(cv2.dilate(mine, np.ones((3, 3), np.uint8)).astype(np.float32) / 255.0, (3, 3), 0)
+            edge[hole_all[sl] > 0] = 0  # inside the hole only the ramps decide
+            alpha = np.maximum(edge * (core > 0), (mine > 0) * ramp)[..., None]
+            out[sl] = (crop.astype(np.float32) * (1 - alpha) + patch.astype(np.float32) * alpha + 0.5).astype(np.uint8)
+            left[sl][mine > 0] = 0
+
+        # one pass over each whole erased area: the fill gets the texture of the picture around it
+        H, W = mask.shape
+        for x, y, w, h in self._areas(mask):
+            ya, yb = max(0, y - h - 24), min(H, y + 2 * h + 24)
+            xa, xb = max(0, x - 40), min(W, x + w + 40)
+            sl = np.s_[ya:yb, xa:xb]
+            out[sl] = _restore_detail(out[sl], out[sl], hole_all[sl])
         return out
+
+
+def _detail(img: np.ndarray) -> np.ndarray:
+    """The fine detail of an image (texture, grain): the image minus a blurred copy."""
+    f = img.astype(np.float32)
+    return f - cv2.GaussianBlur(f, (0, 0), 1.5)
+
+
+def _restore_detail(crop: np.ndarray, patch: np.ndarray, hole: np.ndarray) -> np.ndarray:
+    """Give the filled hole the same fine texture as the picture around it.
+
+    Fill models draw the right colours and shapes but smoother than a real video frame,
+    so the erased area looks blurred. The fine detail just outside the hole is mirrored
+    into it (the closest real texture: wood grain, fabric, film grain) and scaled to the
+    same strength as around the hole; the fill's own smooth detail is replaced.
+    """
+    h_, w_ = hole.shape
+    ys, xs = np.nonzero(hole)
+    if not len(ys):
+        return patch
+    y0, y1 = ys.min(), ys.max() + 1
+    hh = y1 - y0
+    src = _detail(crop)
+    # mirror rows across the hole's top edge (or bottom edge when there is no room above)
+    rows = np.arange(y0, y1)
+    if y0 >= hh:
+        mirror = y0 - 1 - (rows - y0)
+    elif h_ - y1 >= hh:
+        mirror = y1 + (y1 - 1 - rows)
+    else:
+        mirror = np.abs(rows - (y0 - 1)) % h_  # little room either way: best effort
+    mirror = np.clip(mirror, 0, h_ - 1)
+    copied = np.zeros_like(src)
+    copied[y0:y1] = src[mirror]
+    ring = (cv2.dilate(hole, np.ones((31, 31), np.uint8)) > 0) & (hole == 0)
+    near = src[ring]
+    from_ = copied[hole > 0]
+    if not len(near) or not len(from_):
+        return patch
+    lim = 2.5 * float(near.std()) + 1.0  # texture only: strong edges (a pan handle) would echo as ghosts
+    copied = np.clip(copied, -lim, lim)
+    from_ = copied[hole > 0]
+    gain = float(np.clip(near.std() / (from_.std() + 1e-6), 0.0, 1.5))
+    base = cv2.GaussianBlur(patch.astype(np.float32), (0, 0), 1.5)  # the fill without its own detail
+    out = patch.astype(np.float32)
+    sel = hole > 0
+    out[sel] = base[sel] + copied[sel] * gain
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
