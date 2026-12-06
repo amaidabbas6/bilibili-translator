@@ -143,7 +143,86 @@ def _caption_box(img, x0, y0, x1, y1, lh=None):
     bx, by, bw, bhh = stats[i, :4]
     if bx == 0 or by == 0 or bx + bw >= wx1 - wx0 or by + bhh >= wy1 - wy0:
         return None  # flat colour runs on past the window: a plain wall or sky, not a caption card
+    if bw > (x1 - x0) + 3 * lh or bhh > (y1 - y0) + 1.5 * lh:
+        return None  # much bigger than its text: a pale object (a pillow, a sheet), not a caption card
     return wx0 + bx, wy0 + by, wx0 + bx + bw, wy0 + by + bhh
+
+
+def _popup_badges(img, frame_h: float):
+    """Promotional pop-ups in ``img`` (BGR): Bilibili's like / coin / favourite / share pill,
+    follow buttons and similar badges. They are drawn on the video as a pure white rounded
+    badge (pill or circle) holding icons or an avatar - mostly pictures, so OCR misses them.
+
+    ``frame_h``: the video frame's height in ``img`` pixels (sizes are relative to it).
+    Returns [(x, y, w, h)] in ``img`` pixels.
+    """
+    H, W = img.shape[:2]
+    mn, mx = img.min(axis=2), img.max(axis=2)
+    white = ((mn >= 232) & ((mx.astype(np.int16) - mn) <= 28)).astype(np.uint8) * 255
+    white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    lum = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    found = []
+    for c in cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(c)
+        # badge-sized (letters and small logos are smaller) and pill- or circle-shaped
+        if not (0.06 * frame_h <= h <= 0.2 * frame_h) or not (0.8 <= w / h <= 7.5):
+            continue
+        filled = np.zeros((h, w), np.uint8)
+        cv2.drawContours(filled, [c - [x, y]], -1, 255, -1)
+        inside = filled > 0
+        if inside.mean() < 0.55:
+            continue
+        k = max(2, int(h * 0.18))  # rounded: the corners of its box are not white (walls, screens are)
+        if np.mean([q.mean() for q in (inside[:k, :k], inside[:k, -k:], inside[-k:, :k], inside[-k:, -k:])]) > 0.45:
+            continue
+        wpart = white[y:y + h, x:x + w] > 0
+        detail = (inside & ~wpart).sum() / inside.sum()  # icons / avatar inside the white
+        if not (0.02 <= detail <= 0.6):
+            continue
+        pad = max(3, h // 6)  # clearly brighter than the picture right around it
+        X0, Y0, X1, Y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+        ring = np.ones((Y1 - Y0, X1 - X0), bool)
+        ring[y - Y0:y - Y0 + h, x - X0:x - X0 + w] = ~inside
+        around = lum[Y0:Y1, X0:X1][ring]
+        if not len(around) or np.median(lum[y:y + h, x:x + w][inside & wpart]) - np.percentile(around, 75) < 12:
+            continue
+        found.append((x, y, w, h))
+    return found
+
+
+def _keep_steady_popups(popups, masks, log):
+    """Keep pop-ups seen in at least 3 of 5 neighbouring samples (a pop-up stays up for
+    seconds; a white object passing by does not), add them to ``masks`` two samples longer
+    on each side (the dot it grows from and shrinks to), and say how many there were."""
+    def overlaps(a, b):
+        ix = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+        iy = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+        return ix > 0 and iy > 0 and ix * iy >= 0.3 * min(a[2] * a[3], b[2] * b[3])
+
+    n = len(popups)
+    steady = [[r for r in popups[k]
+               if sum(any(overlaps(r, q) for q in popups[j]) for j in range(max(0, k - 2), min(n, k + 3))) >= 3]
+              for k in range(n)]
+
+    def poly(r):
+        x, y, w, h = r
+        pad = max(4, int(h * 0.12))  # anti-aliased edge and drop shadow
+        return np.array([[x - pad, y - pad], [x + w + pad, y - pad],
+                         [x + w + pad, y + h + pad], [x - pad, y + h + pad]], np.int32)
+
+    kept = sum(len(rs) for rs in steady)
+    for k in range(n):
+        # a pop-up grows and shrinks faster than the samples: also cover where it was a sample
+        # before and after (a white end left outside the area grows into a white blob)
+        add = [poly(r) for j in (k - 1, k, k + 1) if 0 <= j < n for r in steady[j]]
+        if not add:  # the dot it grows from / shrinks to: the nearest box up to two samples away
+            for j in (k - 2, k + 2):
+                if 0 <= j < n:
+                    add += [poly(r) for r in steady[j]]
+        if add and k < len(masks):
+            masks[k] = (masks[k] or []) + add
+    if kept:
+        log(f"Promotional pop-ups (like/subscribe badges) found in {kept} samples, erased")
 
 
 def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float = 4.0,
@@ -165,16 +244,24 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
     total = max(1, int(info.duration * sample_fps))
     times, masks, texts = [], [], []
     blocks_at = []  # per sample: [(text block rect in frame pixels, its box polygon or None)]
+    popups = []  # per sample: promotional badges [(x, y, w, h)] in frame pixels
     found = boxed = 0
     for k, small in enumerate(iter_frames(path, info, vf=vf, size=(sw, sh))):
         if cancel_event is not None and cancel_event.is_set():
             break
+        popups.append([(int(px / scale), int(py / scale) + y0, int(pw / scale), int(ph / scale))
+                       for px, py, pw, ph in _popup_badges(small, H * scale)])
         res, _ = ocr(small)
         items = []
         for box, text, score in res or []:
             if float(score) < 0.3 or len(str(text).strip()) == 0:
                 continue
             p = np.array(box, np.float32)
+            # burned-in captions are level; tilted text is printed on something in the scene
+            # (a pillow, a box, a sign): leave it, erasing it leaves a smear for nothing
+            dx, dy = p[1] - p[0]
+            if dx <= 0 or abs(np.degrees(np.arctan2(dy, dx))) > 8:
+                continue
             sx0, sy0 = p.min(axis=0)
             sx1, sy1 = p.max(axis=0)
             items.append([sx0, sy0, sx1, sy1, str(text).strip(), float(score)])
@@ -258,6 +345,7 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
                         masks[k] = (masks[k] or []) + [match]
                         boxed += 1
                         break
+    _keep_steady_popups(popups, masks, log)
     log(f"Burned-in captions found in {found}/{len(times)} samples"
         + (f" ({boxed} on a background box, erased with the box)" if boxed else ""))
     return CaptionTrack(times, masks, (H, W), texts, sample_fps)
