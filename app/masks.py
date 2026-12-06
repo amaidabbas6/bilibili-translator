@@ -49,26 +49,7 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
     # join letters into whole words/logos, then cover each with a padded solid box:
     # edge detection misses the soft outline/shadow of a logo, which would leave a ghost.
     k = max(9, H // 60)
-    if not regions:
-        # the straight edges of black bars run through the whole picture: not part of any logo
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(static, 8)
-        for i in range(1, n):
-            x, y, w, h, _a = stats[i]
-            if (w > W * 0.5 and h < H * 0.02) or (h > H * 0.5 and w < W * 0.02):
-                static[lab == i] = 0
-        # A logo sits wholly in the border. Static text that runs on past the border into the
-        # picture (a product card such as "26 inch" that stays up for most of the video) is
-        # part of the content: cutting it at the border would erase one letter of a word.
-        # (letters of large text are further apart than the logo kernel joins: use a wider one)
-        kw = max(k, H // 25)
-        whole = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((k, kw), np.uint8))
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(whole, 8)
-        for i in range(1, n):
-            part = lab == i
-            edges = int((static[part] > 0).sum())
-            outside = int(((static > 0) & part & (allowed == 0)).sum())
-            if edges and outside > 0.1 * edges:
-                static[part] = 0
+    full = static.copy()  # before cutting to the border: to see what a piece belongs to
     static &= allowed
 
     blob = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
@@ -84,6 +65,20 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
             continue  # specks, or text that is only on screen part of the time (captions)
         if (w > W * 0.5 and h < H * 0.02) or (h > H * 0.5 and w < W * 0.02):
             continue  # a long straight line: the edge of black bars, not a logo
+        if not regions and bh <= y + h / 2 < H - bh:
+            # In a side strip, halfway up the picture. If static text carries on past the strip's
+            # inner edge on the same rows, this is the start of a word that belongs to the picture
+            # (a product card such as "26 inch" that stays up for most of the video), not a logo:
+            # erasing it would cut one letter off the word.
+            # (looked for within about a letter's height of this piece, past the strip's edge)
+            reach = max(h, 2 * k)
+            beyond = None
+            if x < bw // 2 and x + w + reach > bw // 2:  # left strip
+                beyond = full[y:y + h, bw // 2:x + w + reach]
+            elif x + w > W - bw // 2 and x - reach < W - bw // 2:  # right strip
+                beyond = full[y:y + h, max(0, x - reach):W - bw // 2]
+            if beyond is not None and int((beyond > 0).sum()) >= 0.15 * edges:
+                continue
         clean[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad] = 255
     # a user-drawn box with nothing detected inside -> remove the whole box
     if regions:
