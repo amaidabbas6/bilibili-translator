@@ -256,13 +256,26 @@ def _restore_detail(crop: np.ndarray, patch: np.ndarray, hole: np.ndarray) -> np
     copied[y0:y1] = src[mirror]
     ring = (cv2.dilate(hole, np.ones((31, 31), np.uint8)) > 0) & (hole == 0)
     near = src[ring]
-    from_ = copied[hole > 0]
-    if not len(near) or not len(from_):
+    if not len(near):
         return patch
-    lim = 2.5 * float(near.std()) + 1.0  # texture only: strong edges (a pan handle) would echo as ghosts
-    copied = np.clip(copied, -lim, lim)
-    from_ = copied[hole > 0]
-    gain = float(np.clip(near.std() / (from_.std() + 1e-6), 0.0, 1.5))
+    # Texture only. Its normal strength is measured robustly (a few letters or an edge nearby
+    # must not raise it); anything much stronger in the mirrored detail - letters printed on a
+    # pillow, a pan handle's edge - is dropped, or it shows as an upside-down ghost.
+    sigma = 1.4826 * float(np.median(np.abs(near))) + 0.5
+    strong = (np.abs(copied).max(axis=2) > 6 * sigma).astype(np.uint8)
+    # grain and wood specks are strong too, but small and separate: only connected strokes
+    # (letters, edges) are dropped
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(strong, np.ones((3, 3), np.uint8)), 8)
+    big = np.zeros(n, bool)
+    big[1:] = stats[1:, cv2.CC_STAT_AREA] > 25
+    strong = cv2.dilate(big[lab].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    copied[strong] = 0
+    from_ = copied[(hole > 0) & ~strong]
+    if not len(from_):
+        return patch
+    # same strength as the texture around the hole (its letters and edges left out)
+    target = float(near[np.abs(near) <= 6 * sigma].std())
+    gain = float(np.clip(target / (float(from_.std()) + 1e-6), 0.0, 1.5))
     base = cv2.GaussianBlur(patch.astype(np.float32), (0, 0), 1.5)  # the fill without its own detail
     out = patch.astype(np.float32)
     sel = hole > 0
