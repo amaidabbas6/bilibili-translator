@@ -46,11 +46,31 @@ def detect_watermark(path, info: VideoInfo, samples: int = 40, regions=None, log
         allowed[-bh:, :] = 255
         allowed[:, :bw // 2] = 255
         allowed[:, -bw // 2:] = 255
-    static &= allowed
-
     # join letters into whole words/logos, then cover each with a padded solid box:
     # edge detection misses the soft outline/shadow of a logo, which would leave a ghost.
     k = max(9, H // 60)
+    if not regions:
+        # the straight edges of black bars run through the whole picture: not part of any logo
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(static, 8)
+        for i in range(1, n):
+            x, y, w, h, _a = stats[i]
+            if (w > W * 0.5 and h < H * 0.02) or (h > H * 0.5 and w < W * 0.02):
+                static[lab == i] = 0
+        # A logo sits wholly in the border. Static text that runs on past the border into the
+        # picture (a product card such as "26 inch" that stays up for most of the video) is
+        # part of the content: cutting it at the border would erase one letter of a word.
+        # (letters of large text are further apart than the logo kernel joins: use a wider one)
+        kw = max(k, H // 25)
+        whole = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((k, kw), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(whole, 8)
+        for i in range(1, n):
+            part = lab == i
+            edges = int((static[part] > 0).sum())
+            outside = int(((static > 0) & part & (allowed == 0)).sum())
+            if edges and outside > 0.1 * edges:
+                static[part] = 0
+    static &= allowed
+
     blob = cv2.morphologyEx(static, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(blob, 8)
     clean = np.zeros_like(static)
@@ -293,6 +313,26 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
                     break
             else:
                 blocks.append([it])
+        # A spoken caption is one block of text. Separate blocks side by side on the same row
+        # ("16 inch", "22 inch", "26 inch" under three suitcases) are labels in the scene: keep them.
+        def span(b):
+            return (min(it[0] for it in b), min(it[1] for it in b), max(it[2] for it in b),
+                    max(it[3] for it in b), min(it[3] - it[1] for it in b))
+        labels = set()
+        for i, a in enumerate(blocks):
+            for j in range(i + 1, len(blocks)):
+                ra, rb = span(a), span(blocks[j])
+                lh = max(ra[4], rb[4])
+                gap = max(ra[0], rb[0]) - min(ra[2], rb[2])
+                # alike in size and lined up: a caption next to a channel name isn't
+                alike = (min(ra[4], rb[4]) > 0.8 * lh and abs(ra[1] - rb[1]) < 0.5 * lh
+                         and abs(ra[3] - rb[3]) < 0.5 * lh)
+                if alike and gap > 2.0 * lh:
+                    labels.update((i, j))
+        if labels:
+            drop = [it for i in labels for it in blocks[i]]
+            in_band = [it for it in in_band if not any(it is d for d in drop)]
+            blocks = [b for i, b in enumerate(blocks) if i not in labels]
         here = []
         for b in blocks:
             lh = max(it[3] - it[1] for it in b)
