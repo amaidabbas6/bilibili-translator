@@ -156,11 +156,33 @@ def _caption_box(img, x0, y0, x1, y1, lh=None):
     if counts.max() < inside.size * 0.4:
         return None  # behind the letters is not one flat colour: plain outlined text, no box
     bx, by, bw, bhh = stats[i, :4]
-    if bx == 0 or by == 0 or bx + bw >= wx1 - wx0 or by + bhh >= wy1 - wy0:
-        return None  # flat colour runs on past the window: a plain wall or sky, not a caption card
-    if bw > (x1 - x0) + 3 * lh or bhh > (y1 - y0) + 1.5 * lh:
-        return None  # much bigger than its text: a pale object (a pillow, a sheet), not a caption card
-    return wx0 + bx, wy0 + by, wx0 + bx + bw, wy0 + by + bhh
+    if not (bx == 0 or by == 0 or bx + bw >= wx1 - wx0 or by + bhh >= wy1 - wy0
+            or bw > (x1 - x0) + 3 * lh or bhh > (y1 - y0) + 1.5 * lh):
+        return wx0 + bx, wy0 + by, wx0 + bx + bw, wy0 + by + bhh
+    # The flat colour reaches past the window or is much bigger than its text: a plain wall or a
+    # pale object - or a card touching something of its own colour (a white watermark's letters
+    # right under a white caption card) that the fill ran into. A card is a rectangle: grow one
+    # out from the text row by row and column by column while each is (nearly) all box colour.
+    # A neighbour touching it at a few points doesn't fill a whole row, so it can't pull the edge.
+    tx0, ty0, tx1, ty1 = x0 - wx0, y0 - wy0, x1 - wx0, y1 - wy0
+    full = 0.9
+    top, bot = ty0, ty1
+    while top > 0 and close[top - 1, tx0:tx1].mean() >= full:
+        top -= 1
+    while bot < close.shape[0] and close[bot, tx0:tx1].mean() >= full:
+        bot += 1
+    left, right = tx0, tx1
+    while left > 0 and close[top:bot, left - 1].mean() >= full:
+        left -= 1
+    while right < close.shape[1] and close[top:bot, right].mean() >= full:
+        right += 1
+    if top == 0 or left == 0 or bot >= close.shape[0] or right >= close.shape[1]:
+        return None  # one flat colour all round: a plain wall or sky, not a caption card
+    if top == ty0 or bot == ty1 or left == tx0 or right == tx1:
+        return None  # no margin of box colour on every side of the text: no card
+    if right - left > (x1 - x0) + 3 * lh or bot - top > (y1 - y0) + 1.5 * lh:
+        return None  # much bigger than its text: a pale object, not a caption card
+    return wx0 + left, wy0 + top, wx0 + right, wy0 + bot
 
 
 def _popup_badges(img, frame_h: float):
