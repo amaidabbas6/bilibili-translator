@@ -319,13 +319,19 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
                         grew = True
                         break
         polys, lines = [], []
-        # lines stacked on top of each other form one caption; its background box holds them all
+        # lines stacked on top of each other form one caption; its background box holds them all.
+        # The lines of one caption are centred on each other: the shorter lies mostly within the
+        # longer. A channel name or logo just below one end of a caption only touches its corner;
+        # taken in, the block has no single flat background and the caption's box is left behind.
+        def stacked(a, b):
+            overlap = min(a[2], b[2]) - max(a[0], b[0])
+            return overlap > 0.5 * min(a[2] - a[0], b[2] - b[0])
         blocks = []
         for it in sorted(in_band, key=lambda it: it[1]):
             for b in blocks:
                 last = b[-1]
                 lh = max(it[3] - it[1], last[3] - last[1])
-                if -0.3 * lh <= it[1] - last[3] <= 1.0 * lh and min(it[2], last[2]) - max(it[0], last[0]) > 0:
+                if -0.3 * lh <= it[1] - last[3] <= 1.0 * lh and stacked(it, last):
                     b.append(it)
                     break
             else:
