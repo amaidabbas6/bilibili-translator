@@ -125,6 +125,7 @@ class Pipeline:
         self.keep = None  # kept (start, end) ranges of the original when parts were cut
         self.partial = None  # the video being rendered: playable while it grows (watch_so_far)
         self._snaps = 0
+        self.audio_at_speed = None  # the English mix: voice already sped up, music at normal speed
 
     def _check(self):
         while self.pause is not None and self.pause.is_set() and not self.cancel.is_set():
@@ -203,6 +204,14 @@ class Pipeline:
             dub = synthesize_track(eng_segs, info.duration, o.tts_engine, o.voice, self.log,
                                    lambda f: self.progress("Generating English voice", f * share), self.cancel)
             self._check()
+            speed = self._speed()
+            if speed != 1.0:
+                # Only the English voice follows the playback speed; the background music
+                # stays at its normal speed (this mix is already timed for the result).
+                raw, fast = work / "dub_1x.wav", work / "dub_speed.wav"
+                ff.write_wav(raw, dub, SR)
+                ff.run(["-i", str(raw), "-af", atempo(speed), "-ar", str(SR), "-ac", "1", str(fast)])
+                dub = ff.decode_audio(fast, SR, 1)[:, 0]
             n = len(dub)
             mix = np.zeros((n, 2), np.float32)
             if keep_music:
@@ -218,6 +227,12 @@ class Pipeline:
                     self._check()
                     ff.write_wav(music_wav, music, SEP_SR)
                 orig_audio = ff.decode_audio(music_wav, SR, 2)
+                if speed != 1.0 and len(orig_audio):
+                    # music at normal speed, cut (or repeated) to the sped-up video's length
+                    target = int(round(len(orig_audio) / speed))
+                    if target > len(orig_audio):
+                        orig_audio = np.tile(orig_audio, (-(-target // len(orig_audio)), 1))
+                    orig_audio = orig_audio[:target]
                 if len(orig_audio) > n:
                     mix = np.zeros((len(orig_audio), 2), np.float32)
                 mix[: len(orig_audio)] += orig_audio * o.original_volume
@@ -227,6 +242,7 @@ class Pipeline:
                 mix /= peak / 0.99
             audio_path = work / "english_audio.wav"
             ff.write_wav(audio_path, mix, SR)
+            self.audio_at_speed = audio_path
         elif o.dub_audio and lang == "en":
             self.log("Audio is already English - keeping original audio")
 
@@ -282,7 +298,9 @@ class Pipeline:
             maps += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
         speed = self._speed()
         codec_a = ["-c:a", "aac", "-b:a", "192k"] if (audio_path or self.keep or speed != 1.0) else ["-c:a", "copy"]
-        if speed != 1.0 and (audio_path or info.has_audio):
+        if speed != 1.0 and audio_path:
+            self.log(f"Playback speed: {speed:g}x (background music kept at normal speed)")
+        elif speed != 1.0 and info.has_audio:
             codec_a = ["-af", atempo(speed)] + codec_a  # faster/slower, same pitch
             self.log(f"Playback speed: {speed:g}x")
         ff.run(args + maps + ["-c:v", "copy", *codec_a, "-movflags", "+faststart", str(final)])
@@ -400,7 +418,7 @@ class Pipeline:
                 "-r", f"{info.fps:.6f}", "-i", "pipe:0"]
         if sound is not None:
             args += ["-i", str(sound), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"]
-            if speed != 1.0:
+            if speed != 1.0 and sound != self.audio_at_speed:  # the English mix is already timed
                 args += ["-af", atempo(speed)]
         args += ["-c:v", "libx264", "-crf", str(o.crf), "-preset", "medium", "-pix_fmt", "yuv420p",
                  "-g", str(max(1, round(info.fps * 2))),
