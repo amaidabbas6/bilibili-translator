@@ -346,6 +346,16 @@ class SetupPage(QWidget):
                               "Voices keep their normal pitch; captions are re-timed to match.")
         self.speed.setAccessibleName("Playback speed")
         l6.addWidget(self.speed)
+        self.music_speed = Segmented([("Normal speed", "normal"), ("Video speed", "video")],
+                                     current="normal", compact=True)
+        self.music_speed.setFixedWidth(220)
+        self.music_speed.setAccessibleName("Background music speed")
+        self.music_speed.setToolTip("How the background music plays when the video is faster or slower.\n"
+                                    "Normal speed: the music plays as in the original; only the English voice\n"
+                                    "follows the video's speed.\n"
+                                    "Video speed: the music speeds up or slows down together with the video.\n"
+                                    "Used when the English voice is on with some background music kept.")
+        l6.addWidget(inset_row("Background music", self.music_speed))
         sl.addWidget(c6)
         sl.addStretch(1)
 
@@ -767,6 +777,11 @@ class MainWindow(QMainWindow):
         s.btn_undo_cut.clicked.connect(lambda: self.cuts and self._remove_cut(len(self.cuts) - 1))
         s.tracks.cut_clicked.connect(self._remove_cut)
         s.speed.changed.connect(lambda _: self._cuts_changed())
+        s.music_speed.set_value(self.settings.value("speed/music", "normal", str))
+        s.music_speed.changed.connect(lambda v: self.settings.setValue("speed/music", v))
+        for sig in (s.speed.changed, s.dub_on.toggled, s.music.valueChanged):
+            sig.connect(lambda *_: self._music_speed_enabled())
+        self._music_speed_enabled()
         s.btn_logo.clicked.connect(self.on_pick_logo)
         s.logo_on.toggled.connect(lambda _: (self._logo_changed(), self._update_estimate()))
         s.short_on.setChecked(str(self.settings.value("short/enabled", False)).lower() in ("true", "1"))
@@ -888,7 +903,13 @@ class MainWindow(QMainWindow):
             logo_corner=s.logo_corner.currentData(), logo_size=s.logo_size.value(),
             logo_opacity=s.logo_opacity.value() / 100, logo_edge=s.logo_edge.isChecked(),
             short_format=s.short_on.isChecked(), short_fill=s.short_fill.value(), speed=s.speed.value(),
+            music_follows_speed=s.music_speed.value() == "video",
         )
+
+    def _music_speed_enabled(self):
+        """The music speed choice only matters when the speed changes and English voice + music are on."""
+        s = self.setup
+        s.music_speed.setEnabled(s.speed.value() != 1.0 and s.dub_on.isChecked() and s.music.value() > 0)
 
     def _estimate(self, o: Options) -> dict:
         """Rough per-step seconds, calibrated on a 2-core laptop CPU."""

@@ -95,6 +95,7 @@ class Options:
     tts_engine: str = "edge"  # "edge" (free) | "offline"
     voice: str = "en-US-AriaNeural"
     original_volume: float = 0.5  # music/ambience (original voice removed) kept under the dub
+    music_follows_speed: bool = False  # sped-up/slowed video: False = music at normal speed, True = music at video speed
     # channel logo drawn on every frame
     logo_path: str | None = None
     logo_corner: str = "top-right"  # top-left | top-right | bottom-left | bottom-right
@@ -204,7 +205,8 @@ class Pipeline:
             dub = synthesize_track(eng_segs, info.duration, o.tts_engine, o.voice, self.log,
                                    lambda f: self.progress("Generating English voice", f * share), self.cancel)
             self._check()
-            speed = self._speed()
+            # music at video speed: mix at 1x here; the whole mix gets the speed change when saving
+            speed = 1.0 if o.music_follows_speed else self._speed()
             if speed != 1.0:
                 # Only the English voice follows the playback speed; the background music
                 # stays at its normal speed (this mix is already timed for the result).
@@ -242,7 +244,8 @@ class Pipeline:
                 mix /= peak / 0.99
             audio_path = work / "english_audio.wav"
             ff.write_wav(audio_path, mix, SR)
-            self.audio_at_speed = audio_path
+            if speed != 1.0:
+                self.audio_at_speed = audio_path  # already timed for the result: no second speed change
         elif o.dub_audio and lang == "en":
             self.log("Audio is already English - keeping original audio")
 
@@ -298,11 +301,13 @@ class Pipeline:
             maps += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
         speed = self._speed()
         codec_a = ["-c:a", "aac", "-b:a", "192k"] if (audio_path or self.keep or speed != 1.0) else ["-c:a", "copy"]
-        if speed != 1.0 and audio_path:
-            self.log(f"Playback speed: {speed:g}x (background music kept at normal speed)")
-        elif speed != 1.0 and info.has_audio:
+        if speed != 1.0 and audio_path and audio_path == self.audio_at_speed:
+            self.log(f"Playback speed: {speed:g}x"
+                     + (" (background music kept at normal speed)" if o.original_volume > 0 else ""))
+        elif speed != 1.0 and (audio_path or info.has_audio):
             codec_a = ["-af", atempo(speed)] + codec_a  # faster/slower, same pitch
-            self.log(f"Playback speed: {speed:g}x")
+            self.log(f"Playback speed: {speed:g}x"
+                     + (" (background music at video speed)" if audio_path and o.original_volume > 0 else ""))
         ff.run(args + maps + ["-c:v", "copy", *codec_a, "-movflags", "+faststart", str(final)])
         self.progress("Done", 1)
         self.log(f"Finished: {final}")
