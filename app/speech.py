@@ -90,7 +90,7 @@ def _voice_activity(voice, mix, sr: int = 16000, hop: int = 320):
 
 
 def _run(model, audio, task, language, progress, cancel_event, duration, voiced=None, log=None,
-         strict=None):
+         strict=None, song=None):
     """``strict``: check every line harder (Whisper was only fairly sure of the language).
     None -> decide from the language Whisper detects. Returns ([], info) when there is
     no clear speech at all."""
@@ -114,7 +114,7 @@ def _run(model, audio, task, language, progress, cancel_event, duration, voiced=
             words = [w for w in (s.words or []) if w.word.strip()]
             start = float(words[0].start) if words else float(s.start)
             end = float(words[-1].end) if words else float(s.end)
-            why = _invented(s, t, words, start, end, voiced, bool(strict))
+            why = _invented(s, t, words, start, end, voiced, bool(strict), song)
             if why:
                 dropped[why] = dropped.get(why, 0) + 1
             else:
@@ -127,7 +127,7 @@ def _run(model, audio, task, language, progress, cancel_event, duration, voiced=
     return out, info
 
 
-def _invented(s, text, words, start, end, voiced, strict=False):
+def _invented(s, text, words, start, end, voiced, strict=False, song=None):
     """Why this caption is not real speech, or "" when it is."""
     plain = _plain(text)
     if not any(ch.isalnum() for ch in plain):
@@ -151,7 +151,20 @@ def _invented(s, text, words, start, end, voiced, strict=False):
         part = voiced[a:b]
         if not len(part) or part.mean() < 0.25:
             return "with no voice under them"
+    if song is not None and song.sung(start, end):
+        return "sung (song lyrics in the music)"
     return ""
+
+
+def _song_check(audio, log):
+    """Tells singing from talking, so song lyrics in the music are not captioned (None if unavailable)."""
+    try:
+        from .sound_tags import SongCheck
+
+        return SongCheck(audio, log)
+    except Exception as e:  # e.g. offline on the first run: the model can't be downloaded
+        log(f"Could not load the speech/singing check ({e}); song lyrics may be captioned")
+        return None
 
 
 def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, progress=None,
@@ -173,9 +186,11 @@ def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, p
         audio = decode_audio(voice, 16000, 1)[:, 0]
         voiced = _voice_activity(audio, mix)
         log(f"Voice heard in {voiced.mean() * len(voiced) * 0.02:.0f}s of the video")
+    song = _song_check(audio, log)
     model = _load_model(model_size, log)
     log("Recognising speech...")
-    orig, info = _run(model, audio, "transcribe", None, progress, cancel_event, duration, voiced, log)
+    orig, info = _run(model, audio, "transcribe", None, progress, cancel_event, duration, voiced, log,
+                      song=song)
     lang, sure = info.language, float(info.language_probability)
     if stats is not None:
         stats["language_probability"] = sure
@@ -198,7 +213,7 @@ def transcribe_and_translate(wav: Path, model_size: str, translator: str, log, p
 
     log("Translating speech to English with Whisper (offline)...")
     eng, _ = _run(model, audio, "translate", lang, progress, cancel_event, duration, voiced, log,
-                  strict=sure < 0.8)
+                  strict=sure < 0.8, song=song)
     return lang, orig, eng
 
 

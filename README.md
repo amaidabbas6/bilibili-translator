@@ -34,6 +34,7 @@ Double-click `run.bat` (the first run installs the components, a few minutes).
 | Watermark / caption removal | **MI-GAN** inpainting (ONNX, MIT) — or **LaMa** (Apache-2.0) for best quality | fills the hole with matching texture instead of blur; only masked pixels change; temporal cache prevents flicker |
 | Find burned-in captions | RapidOCR (PaddleOCR models, ONNX) | tight per-line text masks, 4 checks per second |
 | Speech recognition | faster-whisper (Whisper, MIT) | runs locally on the CPU |
+| Speech vs. singing | CED-mini sound tagger (AudioSet, free ONNX, CPU) | song lyrics in background music are never turned into captions |
 | Translation | Google Translate's free public endpoint (no key), or Whisper offline translate | automatic fallback to offline |
 | English voice | Microsoft Edge neural voices (edge-tts, free) or offline Windows voices | lines are time-fitted to the original speech |
 | Background music | UVR MDX-Net Kim_Vocal_2 (free ONNX, CPU) | removes the original speaker's voice so only music/sounds stay under the English voice |
@@ -60,4 +61,4 @@ So a video with a watermark *and* burned-in captions costs roughly 4 s per chang
 Long videos are an overnight job on such a laptop; a recent desktop CPU is several times faster.
 Use **OpenCV** for a quick draft. Whisper `small` is a good speech-model balance; `medium` is more accurate but slower.
 
-Models are downloaded once into the `models` folder (MI-GAN ~28 MB, LaMa ~208 MB if chosen, Whisper small ~460 MB).
+Models are downloaded once into the `models` folder (MI-GAN ~28 MB, LaMa ~208 MB if chosen, Whisper small ~460 MB, speech/singing check ~10 MB).
