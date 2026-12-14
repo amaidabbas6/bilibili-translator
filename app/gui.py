@@ -1202,6 +1202,17 @@ class MainWindow(QMainWindow):
         if not self.video_path and not s.url.text().strip():
             s.url.setFocus()
             return
+        if self.logo_path and not s.logo_on.isChecked():
+            # a logo is chosen but switched off: easy to miss, and the whole render would go without it
+            box = QMessageBox(QMessageBox.Question, "Channel logo is off",
+                              f"Your logo ({Path(self.logo_path).name}) is chosen but switched off,\n"
+                              "so it won't be on this video.", parent=self)
+            add = box.addButton("Add my logo", QMessageBox.AcceptRole)
+            box.addButton("No logo this time", QMessageBox.RejectRole)
+            box.setDefaultButton(add)
+            box.exec()
+            if box.clickedButton() is add:
+                s.logo_on.setChecked(True)
         o = self._options()
         self._est = self._estimate(o) if self.info else {}
         p = self.proc

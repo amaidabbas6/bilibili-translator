@@ -280,6 +280,10 @@ class Pipeline:
             logo = LogoOverlay(o.logo_path, out_w, out_h, o.logo_corner, o.logo_size,
                                o.logo_opacity, o.logo_edge)
             self.log(f"Adding logo: {Path(o.logo_path).name} ({o.logo_corner})")
+        elif o.logo_path:
+            self.log(f"Logo not added: the file is missing ({o.logo_path})")
+        else:
+            self.log("Logo: off")
         if wm_mask is not None or (cap_track and any(m is not None for m in cap_track.masks)) or renderer or logo or canvas or self._speed() != 1.0:
             video_only = work / "video_clean.mp4"
             sound = audio_path or (src if info.has_audio else None)
