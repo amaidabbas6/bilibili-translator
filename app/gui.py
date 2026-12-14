@@ -1285,6 +1285,10 @@ class MainWindow(QMainWindow):
             self._set_stage("speech", "done", f"{LANG_NAMES.get(lang, lang)} detected")
             if lang == "en":
                 self._set_stage("translate", "done", "Already English")
+        if msg.startswith("No clear speech") or msg.startswith("No speech found"):
+            # only music/singing: the language Whisper named was a guess, not speech it found
+            self._set_stage("speech", "done", "No speech (music)")
+            self._set_stage("translate", "done", "Nothing to translate")
         if msg.startswith("Translating"):
             self._activate("translate")
         if msg.startswith("Wrote") and "English captions" in msg:
