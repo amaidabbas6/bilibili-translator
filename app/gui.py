@@ -1144,7 +1144,10 @@ class MainWindow(QMainWindow):
                 from rapidocr_onnxruntime import RapidOCR
 
                 y0 = int(info.height * o.caption_band_top)
-                res, _ = RapidOCR()(frame[y0:])
+                try:
+                    res, _ = RapidOCR()(frame[y0:])
+                except Exception:
+                    res = None
                 for box, text, score in res or []:
                     if float(score) >= 0.5:
                         cv2.fillPoly(mask, [(np.array(box, np.float32) + [0, y0]).astype(np.int32)], 255)

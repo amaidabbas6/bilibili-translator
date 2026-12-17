@@ -67,11 +67,25 @@ def download(
         opts["cookiesfrombrowser"] = (cookies_browser,)
 
     log(f"Fetching video info: {url}")
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if "entries" in info:  # multi-part videos: take the first part
-            info = info["entries"][0]
-        path = result.get("path") or ydl.prepare_filename(info)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if "entries" in info:  # multi-part videos: take the first part
+                info = info["entries"][0]
+            path = result.get("path") or ydl.prepare_filename(info)
+    except Exception as exc:
+        msg = str(exc)
+        if "Could not copy" in msg and "cookie database" in msg:
+            raise RuntimeError(
+                f"Could not read {cookies_browser.capitalize()} cookies because the browser is "
+                "locking its cookie file.\n\n"
+                "To fix this, do one of the following:\n"
+                f"1. Close {cookies_browser.capitalize()} completely (including in the Windows system tray) and retry.\n"
+                "2. Switch the login option next to Download to Firefox (which doesn't lock cookies).\n"
+                "3. Export your Bilibili cookies to a cookies.txt file and select it instead.\n"
+                "4. Switch to 'Not signed in' if you don't need 1080p or members-only access."
+            ) from exc
+        raise
     p = Path(path)
     if not p.exists():
         p = p.with_suffix(".mp4")

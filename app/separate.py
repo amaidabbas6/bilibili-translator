@@ -77,13 +77,20 @@ def split_vocals(mix: np.ndarray, log=print, progress=None, cancel_event=None):
     xp = np.concatenate([np.zeros((2, TRIM), np.float32), x, np.zeros((2, pad + TRIM), np.float32)], 1)
     starts = range(0, n + pad, GEN)
     vocals = []
-    for k, i in enumerate(starts):
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        spec = sess.run(None, {name: _stft(xp[:, i:i + CHUNK])[None]})[0][0]
-        vocals.append(_istft(spec)[:, TRIM:-TRIM])
-        if progress:
-            progress((k + 1) / len(starts))
+    try:
+        for k, i in enumerate(starts):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            seg = xp[:, i:i + CHUNK]
+            if seg.shape[1] < CHUNK:
+                seg = np.pad(seg, ((0, 0), (0, CHUNK - seg.shape[1])))
+            spec = sess.run(None, {name: _stft(seg)[None]})[0][0]
+            vocals.append(_istft(spec)[:, TRIM:-TRIM])
+            if progress:
+                progress((k + 1) / len(starts))
+    except Exception as exc:
+        log(f"Vocal separation failed ({exc}); continuing with original audio.")
+        return x.T, x.T
     voc = np.concatenate(vocals, 1)[:, :n] * COMPENSATE
     if voc.shape[1] < n:
         voc = np.pad(voc, ((0, 0), (0, n - voc.shape[1])))
