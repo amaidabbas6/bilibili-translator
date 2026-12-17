@@ -16,6 +16,7 @@ SR = 16000
 _SPEECH = (0, 1, 2, 3)  # Speech, Male / Female / Child speech
 _SINGING = (27, 32, 33, 34, 35)  # Singing, Male / Female / Child / Synthetic singing
 _MUSIC = 137
+_CHUNK = 10 * SR  # longest piece given to the model at once
 
 
 def _model_path(log):
@@ -84,7 +85,12 @@ class SongCheck:
             else:
                 rms = float(np.sqrt((x * x).mean()))
                 x = x * (0.05 / rms) if rms > 1e-5 else x  # same loudness for quiet and loud voices
-                p = self.sess.run(None, {self.name: _features(x)[None]})[0][0]
+                # The model takes at most ~30 s at once (it fails past that), and it was
+                # trained on 10 s clips: judge long stretches 10 s at a time and average.
+                parts = [x[i:i + _CHUNK] for i in range(0, len(x), _CHUNK)]
+                parts = [c for c in parts if len(c) >= SR // 2] or parts[:1]
+                p = np.mean([self.sess.run(None, {self.name: _features(c)[None]})[0][0]
+                             for c in parts], axis=0)
                 self.cache[key] = (float(max(p[i] for i in _SPEECH)),
                                    float(max(p[i] for i in _SINGING)), float(p[_MUSIC]))
         return self.cache[key]
