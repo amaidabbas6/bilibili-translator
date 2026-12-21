@@ -1066,9 +1066,13 @@ class MainWindow(QMainWindow):
             self._busy(False)
             self.setup.chips["download"].set_state("pending")
             if msg != "Cancelled":
-                QMessageBox.warning(self, "Download failed",
-                                    msg[:1200] + "\n\nTip: for 1080p or members-only videos pick your browser "
-                                    "login next to the Download button.")
+                from .downloader import _is_network_error
+                tip = ("Tip: the video server couldn't be reached even after trying other servers. "
+                       "Check your internet connection (or VPN / DNS) and press Download again."
+                       if _is_network_error(msg) else
+                       "Tip: for 1080p or members-only videos pick your browser "
+                       "login next to the Download button.")
+                QMessageBox.warning(self, "Download failed", msg[:1200] + "\n\n" + tip)
 
         if self._run_bg(job, done, fail, progress=prog):
             self._busy(True, "Downloading…")

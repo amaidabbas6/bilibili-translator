@@ -1,14 +1,50 @@
 """Bilibili (and any yt-dlp supported site) downloader."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit, urlunsplit
 
 from .ffmpeg_utils import ffmpeg_exe
 
 
 class Cancelled(Exception):
     pass
+
+
+# Attempt plan: first as Bilibili hands it out, then once more as-is (a fresh info fetch often
+# lands on a healthy mirror), then on Bilibili's own mirrors. Their upos URLs are signed
+# independently of the host, so the same path/query works on any upos mirror.
+_MIRROR_PLAN = (None, None, "upos-sz-mirrorali.bilivideo.com", "upos-sz-mirrorcos.bilivideo.com")
+
+_NETWORK_ERRORS = ("getaddrinfo", "failed to resolve", "name or service not known",
+                   "timed out", "connection reset", "connection aborted", "connection refused",
+                   "remote end closed", "max retries exceeded", "temporary failure",
+                   "network is unreachable", "ssl", "incompleteread")
+
+
+def _is_network_error(msg: str) -> bool:
+    m = msg.lower()
+    return any(k in m for k in _NETWORK_ERRORS)
+
+
+def _swap_cdn_host(info: dict, host: str) -> None:
+    """Point every Bilibili upos stream URL in an extracted info dict at another mirror."""
+    def fix(u):
+        if not isinstance(u, str):
+            return u
+        parts = urlsplit(u)
+        if parts.hostname and parts.hostname.startswith("upos-"):
+            return urlunsplit(parts._replace(netloc=host))
+        return u
+
+    for item in [info, *(info.get("entries") or [])]:
+        if not isinstance(item, dict):
+            continue
+        item["url"] = fix(item.get("url"))
+        for f in item.get("formats") or []:
+            f["url"] = fix(f.get("url"))
 
 
 def download(
@@ -66,12 +102,29 @@ def download(
     elif cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
 
-    log(f"Fetching video info: {url}")
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if "entries" in info:  # multi-part videos: take the first part
-            info = info["entries"][0]
-        path = result.get("path") or ydl.prepare_filename(info)
+    path = None
+    for attempt, host in enumerate(_MIRROR_PLAN):
+        if cancel_event is not None and cancel_event.is_set():
+            raise Cancelled()
+        log(f"Fetching video info: {url}" + (f" (retry {attempt}, server {host})" if host else
+                                              f" (retry {attempt})" if attempt else ""))
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if host:
+                    _swap_cdn_host(info, host)
+                info = ydl.process_ie_result(info, download=True)
+                if "entries" in info:  # multi-part videos: take the first part
+                    info = info["entries"][0]
+                path = result.get("path") or ydl.prepare_filename(info)
+            break
+        except yt_dlp.utils.DownloadError as e:
+            if isinstance(getattr(e, "exc_info", (None, None))[1], Cancelled):
+                raise Cancelled() from e
+            if not _is_network_error(str(e)) or attempt == len(_MIRROR_PLAN) - 1:
+                raise
+            log(f"Network problem reaching the video server, trying again: {str(e)[:160]}")
+            time.sleep(3)
     p = Path(path)
     if not p.exists():
         p = p.with_suffix(".mp4")
