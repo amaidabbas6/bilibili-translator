@@ -288,7 +288,10 @@ def detect_captions(path, info: VideoInfo, band=(0.62, 1.0), sample_fps: float =
             break
         popups.append([(int(px / scale), int(py / scale) + y0, int(pw / scale), int(ph / scale))
                        for px, py, pw, ph in _popup_badges(small, H * scale)])
-        res, _ = ocr(small)
+        try:
+            res, _ = ocr(small)
+        except Exception:
+            res = None
         items = []
         for box, text, score in res or []:
             if float(score) < 0.3 or len(str(text).strip()) == 0:
