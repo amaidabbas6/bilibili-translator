@@ -98,8 +98,11 @@ class SongCheck:
     def sung(self, start: float, end: float) -> bool:
         """True when this is singing (song lyrics), not someone talking."""
         speech, singing, music = self.scores(start, end)
+        if speech < NOT_SPEECH:
+            return True  # no talking at all; soft singing can score low on "Singing" and "Music" too
         return speech < SPEECH_MIN and (singing > speech or music > 2 * speech)
 
 
-# Talking scores ~0.8 "Speech" on the separated voice; sung lyrics score below 0.25.
+# Talking scores ~0.7-0.9 "Speech" on the separated voice; sung lyrics score below 0.25, mostly below 0.15.
+NOT_SPEECH = 0.2
 SPEECH_MIN = 0.3
